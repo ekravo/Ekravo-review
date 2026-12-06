@@ -1,3 +1,11 @@
+# Compose file for a single-container deployment.
+#
+# Configuration comes from the environment file next to this file:
+#     cp .env.example .env
+#     docker compose up -d --build
+# .env is gitignored, so it is declared `required: false` below: without it the
+# container still starts (dashboard fails closed, no credentials) instead of
+# failing with "env file .env not found". See docs/OPERATIONS.md for the keys.
 services:
   ekravo-review:
     build:
@@ -10,13 +18,29 @@ services:
     container_name: ekravo-review
     restart: unless-stopped
     env_file:
-      - .env
+      # `required: false` needs Compose v2.24 or newer. Older Compose ignores
+      # the long form, so create .env from .env.example first.
+      - path: .env
+        required: false
     environment:
+      # The container always listens on 8090; HOST_PORT only changes the
+      # published host port. ADDR is pinned so a stray ADDR/WEBHOOK_PORT in
+      # .env cannot move the listener away from the published port.
+      ADDR: ":8090"
       DB_PATH: /data/ekravo-review.db
       CONTEXT_CACHE_DIR: /data/.ekravo-context
     ports:
-      - "${WEBHOOK_PORT:-8090}:8090"
+      - "${HOST_PORT:-8090}:8090"
     volumes:
-      - ./data:/data
-      # Optional: GitHub App private keys and other secrets.
+      # Named volume: Docker copies the image's /data ownership into it, so the
+      # non-root container user can write without a host chown.
+      - ekravo-data:/data
+      # Optional: GitHub App private keys and other secrets (read-only).
       - ./secrets:/data/secrets:ro
+      # To keep the database in ./data on the host instead, drop the volume
+      # above and use a bind mount. The directory must be owned by the
+      # container user first:  sudo chown -R 10001:10001 ./data
+      #   - ./data:/data
+
+volumes:
+  ekravo-data:

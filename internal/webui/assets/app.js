@@ -23,6 +23,9 @@ const state = {
   repoQuery: '',
   repoFilter: 'all',
   watch: { all: true, repos: [] },
+  settings: {},
+  serverSettings: {},
+  settingOverrides: null,
   lastFocus: null,
 };
 
@@ -98,30 +101,45 @@ const emptyState = (title, copy) => `
 
 const skeletonCards = (n) => Array.from({ length: n }, () => '<div class="skeleton-card"></div>').join('');
 
+const API_TIMEOUT_MS = 15000;
+
 async function api(path, options = {}) {
+  const timeout = Number(options.timeout) > 0 ? Number(options.timeout) : API_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
   const init = {
     method: options.method || 'GET',
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
+    signal: controller.signal,
   };
   if (options.body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(options.body);
   }
-  const res = await fetch(path, init);
-  if (res.status === 401) {
-    openGate();
-    throw new Error('Unauthorized');
+  try {
+    const res = await fetch(path, init);
+    if (res.status === 401) {
+      openGate();
+      throw new Error('Unauthorized');
+    }
+    if (!res.ok) {
+      let message = 'Request failed';
+      try {
+        const body = await res.json();
+        message = body.error || message;
+      } catch { /* keep default */ }
+      throw new Error(message);
+    }
+    return await res.json();
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`Request timed out after ${Math.round(timeout / 1000)}s`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
-  if (!res.ok) {
-    let message = 'Request failed';
-    try {
-      const body = await res.json();
-      message = body.error || message;
-    } catch { /* keep default */ }
-    throw new Error(message);
-  }
-  return res.json();
 }
 
 let toastTimer;
@@ -157,8 +175,14 @@ function animateNumber(el, target, suffix = '') {
 
 /* ── overview ──────────────────────────────────────────────────────────── */
 
+let overviewRequest = 0;
+
 async function loadOverview(silent = false) {
+  // Only the newest overview request may paint; older responses are dropped so
+  // a slow range change cannot overwrite a newer one.
+  const request = ++overviewRequest;
   const data = await api(`/api/overview?days=${state.days}`);
+  if (request !== overviewRequest) return;
   state.runtime = data.runtime;
   state.series = Array.isArray(data.series) ? data.series : [];
   renderRuntime();
@@ -263,9 +287,50 @@ function smoothPath(points) {
   return d;
 }
 
+// chartTip owns one tooltip element for the lifetime of the page. Re-renders
+// re-append it, and updates only write text into pre-built nodes so a mousemove
+// never parses HTML or creates layout work beyond the frame that paints it.
+const chartTip = (() => {
+  let el = null;
+  let reviews = null;
+  let findings = null;
+  let date = null;
+
+  const build = () => {
+    el = document.createElement('div');
+    el.className = 'chart-tip';
+    reviews = document.createElement('strong');
+    findings = document.createElement('span');
+    date = document.createElement('span');
+    el.append(
+      reviews,
+      document.createTextNode(' reviews · '),
+      findings,
+      document.createTextNode(' findings'),
+      document.createElement('br'),
+      date,
+    );
+  };
+
+  return {
+    element() {
+      if (!el) build();
+      return el;
+    },
+    set(reviewCount, findingCount, label) {
+      if (!el) build();
+      reviews.textContent = String(reviewCount);
+      findings.textContent = String(findingCount);
+      date.textContent = String(label);
+    },
+  };
+})();
+
 function renderChart(series) {
   const host = $('#chart');
   if (!series.length) {
+    host.onmousemove = null;
+    host.onmouseleave = null;
     host.innerHTML = emptyState('No activity', 'Reviews will appear here as soon as the bot runs.');
     return;
   }
@@ -331,19 +396,26 @@ function renderChart(series) {
       <circle class="chart-dot" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.4"/>
       ${xLabels}
     </svg>
-    <div class="chart-tip"></div>
     ${empty}`;
 
   const svg = host.querySelector('svg');
   const cursor = host.querySelector('.chart-cursor');
-  const tip = host.querySelector('.chart-tip');
+  const tip = chartTip.element();
+  host.appendChild(tip);
 
-  host.onmousemove = (event) => {
+  let hoverIndex = -1;
+  let pointerX = 0;
+  let frame = 0;
+
+  const paint = () => {
+    frame = 0;
     const rect = host.getBoundingClientRect();
     if (!rect.width) return;
-    const x = ((event.clientX - rect.left) / rect.width) * W;
+    const x = ((pointerX - rect.left) / rect.width) * W;
     let index = Math.round((x - L) / step);
     index = Math.max(0, Math.min(series.length - 1, index));
+    if (index === hoverIndex) return;
+    hoverIndex = index;
     const day = series[index];
     const px = (points[index][0] / W) * rect.width;
     const clamped = Math.min(Math.max(px, 64), rect.width - 64);
@@ -351,10 +423,22 @@ function renderChart(series) {
     cursor.setAttribute('x1', points[index][0]);
     cursor.setAttribute('x2', points[index][0]);
     tip.style.left = `${clamped}px`;
-    tip.innerHTML = `<strong>${num(day.reviews)}</strong> reviews · ${num(day.findings)} findings<br>${shortDate(day.date)}`;
-    host.classList.add('is-hovering');
+    chartTip.set(num(day.reviews), num(day.findings), shortDate(day.date));
   };
-  host.onmouseleave = () => host.classList.remove('is-hovering');
+
+  host.onmousemove = (event) => {
+    pointerX = event.clientX;
+    if (!host.classList.contains('is-hovering')) host.classList.add('is-hovering');
+    if (!frame) frame = requestAnimationFrame(paint);
+  };
+  host.onmouseleave = () => {
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    hoverIndex = -1;
+    host.classList.remove('is-hovering');
+  };
   if (svg) svg.setAttribute('aria-hidden', 'true');
 }
 
@@ -727,11 +811,9 @@ async function loadRepos() {
     const data = await api('/api/repos');
     state.repoStats = Array.isArray(data.repos) ? data.repos : [];
     state.available = Array.isArray(data.available) ? data.available : [];
-    const watch = data.watch || {};
-    state.watch = {
-      all: watch.all !== false,
-      repos: Array.isArray(watch.repos) ? watch.repos : [],
-    };
+    const watch = normalizeWatch(data.watch);
+    watchState.confirmed = { all: watch.all, repos: watch.repos.slice() };
+    state.watch = { all: watch.all, repos: watch.repos.slice() };
     renderRepos();
   } catch (error) {
     if (error.message !== 'Unauthorized') {
@@ -741,26 +823,75 @@ async function loadRepos() {
   }
 }
 
-async function saveWatch(patch) {
-  const body = {
-    all: patch.all === undefined ? state.watch.all : patch.all,
-    repos: patch.repos === undefined ? state.watch.repos : patch.repos,
+// watchState tracks the last watch list the server confirmed. Toggles update
+// the local state optimistically and queue a single sequential PUT loop that
+// always sends the newest state, so two fast clicks cannot clobber each other.
+const watchState = {
+  confirmed: { all: true, repos: [] },
+  busy: false,
+  queued: false,
+};
+
+function normalizeWatch(watch) {
+  const src = watch && typeof watch === 'object' ? watch : {};
+  return {
+    all: src.all !== false,
+    repos: Array.isArray(src.repos) ? src.repos.filter((repo) => typeof repo === 'string' && repo) : [],
   };
+}
+
+function watchToast(watch) {
+  if (watch.all) return 'Watching every repository';
+  if (watch.repos.length) {
+    return `Watching ${watch.repos.length} repositor${watch.repos.length === 1 ? 'y' : 'ies'}`;
+  }
+  return 'All repositories paused';
+}
+
+function paintWatch() {
+  if (state.repoFilter === 'watched' || state.repoFilter === 'paused') renderRepos();
+  else paintWatchState();
+}
+
+function saveWatch(patch) {
+  if (patch.all !== undefined) state.watch.all = Boolean(patch.all);
+  if (patch.repos !== undefined) state.watch.repos = patch.repos.slice();
+  paintWatch();
+  return flushWatch();
+}
+
+async function flushWatch() {
+  if (watchState.busy) {
+    watchState.queued = true;
+    return;
+  }
+  watchState.busy = true;
   const allBtn = $('#watch-all');
   if (allBtn) allBtn.disabled = true;
   try {
-    const data = await api('/api/watch', { method: 'PUT', body });
-    state.watch = { all: !!data.all, repos: Array.isArray(data.repos) ? data.repos : [] };
-    if (state.repoFilter === 'watched' || state.repoFilter === 'paused') renderRepos();
-    else paintWatchState();
-    toast(state.watch.all
-      ? 'Watching every repository'
-      : state.watch.repos.length
-        ? `Watching ${state.watch.repos.length} repositor${state.watch.repos.length === 1 ? 'y' : 'ies'}`
-        : 'All repositories paused');
-  } catch (error) {
-    if (error.message !== 'Unauthorized') toast(error.message);
+    do {
+      watchState.queued = false;
+      const body = { all: state.watch.all, repos: state.watch.repos.slice() };
+      try {
+        const data = await api('/api/watch', { method: 'PUT', body });
+        const saved = normalizeWatch(data);
+        watchState.confirmed = { all: saved.all, repos: saved.repos.slice() };
+        if (watchState.queued) continue;
+        state.watch = { all: saved.all, repos: saved.repos.slice() };
+        paintWatch();
+        toast(watchToast(state.watch));
+      } catch (error) {
+        // Roll back to the last confirmed list so the UI never keeps a toggle
+        // the server rejected.
+        watchState.queued = false;
+        state.watch = { all: watchState.confirmed.all, repos: watchState.confirmed.repos.slice() };
+        paintWatch();
+        if (error.message !== 'Unauthorized') toast(error.message);
+        break;
+      }
+    } while (watchState.queued);
   } finally {
+    watchState.busy = false;
     if (allBtn) allBtn.disabled = false;
   }
 }
@@ -778,6 +909,59 @@ async function loadRuntime() {
     }
   }
   renderSettings();
+}
+
+const SETTINGS_KEY = 'ekravo.settings.v1';
+
+function settingOverrides() {
+  if (state.settingOverrides) return state.settingOverrides;
+  let stored = {};
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === 'object') stored = parsed;
+  } catch { /* storage unavailable: fall back to server values */ }
+  state.settingOverrides = stored;
+  return stored;
+}
+
+function persistSettingOverrides(overrides) {
+  try {
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(overrides));
+    state.settingOverrides = overrides;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function paintSetting(env, on) {
+  const el = $(`#switch-rows .switch[data-env="${env}"]`);
+  if (!el) return;
+  el.classList.toggle('is-on', on);
+  el.setAttribute('aria-checked', String(on));
+  el.dataset.value = String(on);
+}
+
+// applySetting flips the switch state, keeps the control in sync, and persists
+// the value. If storage rejects the write the control rolls back, so it never
+// shows a value that was not saved.
+function applySetting(env, on) {
+  const previous = Boolean(state.settings[env]);
+  state.settings[env] = on;
+  paintSetting(env, on);
+
+  const overrides = { ...settingOverrides() };
+  const serverValue = Boolean(state.serverSettings[env]);
+  if (on === serverValue) delete overrides[env];
+  else overrides[env] = on;
+
+  if (!persistSettingOverrides(overrides)) {
+    state.settings[env] = previous;
+    paintSetting(env, previous);
+    return false;
+  }
+  return true;
 }
 
 function renderSettings() {
@@ -809,7 +993,21 @@ function renderSettings() {
     ['Web evidence', 'Check external claims against sources', rt.web_research, 'WEB_RESEARCH'],
   ];
 
-  $('#switch-rows').innerHTML = switches.map(([label, hint, on, env]) => `
+  // The switches are driven by state, not by their own CSS class, so a click
+  // updates the control and the value together. The server reads these flags
+  // from the environment at boot, so a change is kept for this browser (and
+  // the UI keeps showing it) until the server reports the same value.
+  state.serverSettings = {};
+  switches.forEach(([, , on, env]) => { state.serverSettings[env] = Boolean(on); });
+  const overrides = settingOverrides();
+  state.settings = {};
+  switches.forEach(([, , on, env]) => {
+    state.settings[env] = overrides[env] === undefined ? Boolean(on) : Boolean(overrides[env]);
+  });
+
+  $('#switch-rows').innerHTML = switches.map(([label, hint, , env]) => {
+    const on = state.settings[env];
+    return `
     <div class="setting-row">
       <span class="setting-text">
         <span class="setting-label">${esc(label)}</span>
@@ -818,13 +1016,18 @@ function renderSettings() {
       <button class="switch ${on ? 'is-on' : ''}" role="switch" aria-checked="${on}" aria-label="${esc(label)}" data-env="${env}" data-value="${on}">
         <span class="knob"></span>
       </button>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 
   $$('#switch-rows .switch').forEach((el) => {
     el.addEventListener('click', () => {
       const env = el.dataset.env;
-      const next = el.dataset.value === 'true' ? 'false' : 'true';
-      toast(`Set ${env}=${next} in .env, then restart.`);
+      const next = !state.settings[env];
+      if (!applySetting(env, next)) {
+        toast('Could not save the setting in this browser');
+        return;
+      }
+      toast(`Saved ${env}=${String(next)} · set it in .env and restart to apply.`);
     });
   });
 
@@ -989,20 +1192,65 @@ function resetLearningForm() {
 
 /* ── drawer ────────────────────────────────────────────────────────────── */
 
+let reviewOpenRequest = 0;
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function drawerFocusables() {
+  const drawer = $('#drawer');
+  if (!drawer) return [];
+  return $$(FOCUSABLE, drawer).filter((el) => el.getClientRects().length > 0);
+}
+
+// trapDrawerFocus keeps Tab and Shift+Tab cycling inside the open drawer.
+function trapDrawerFocus(event) {
+  if (event.key !== 'Tab') return;
+  const drawer = $('#drawer');
+  if (!drawer.classList.contains('is-open')) return;
+  const items = drawerFocusables();
+  if (!items.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  if (!drawer.contains(active)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
+  if (event.shiftKey && active === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 async function openReview(id) {
-  state.lastFocus = document.activeElement;
+  // Only the newest click may render the drawer; slower responses are dropped.
+  const request = ++reviewOpenRequest;
+  if (!$('#drawer').classList.contains('is-open')) {
+    state.lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   $('#scrim').hidden = false;
   $('#drawer').classList.add('is-open');
   $('#drawer').setAttribute('aria-hidden', 'false');
   $('#drawer-kicker').textContent = 'Review';
   $('#drawer-title').textContent = 'Loading…';
   $('#drawer-body').innerHTML = '<div class="skeleton-block skeleton-tall"></div>';
-  setTimeout(() => $('#drawer-close').focus(), 60);
+  setTimeout(() => {
+    if (request === reviewOpenRequest) $('#drawer-close').focus();
+  }, 60);
 
   try {
     const data = await api(`/api/reviews/${encodeURIComponent(id)}`);
+    if (request !== reviewOpenRequest) return;
     renderReviewDetail(data.review, data.findings || []);
   } catch (error) {
+    if (request !== reviewOpenRequest) return;
     if (error.message !== 'Unauthorized') {
       $('#drawer-title').textContent = 'Could not load review';
       $('#drawer-body').innerHTML = emptyState('Unavailable', error.message);
@@ -1071,10 +1319,14 @@ function renderReviewDetail(review, findings) {
 }
 
 function closeDrawer() {
+  // Invalidate any in-flight detail request so it cannot paint a closed drawer.
+  reviewOpenRequest += 1;
   $('#drawer').classList.remove('is-open');
   $('#drawer').setAttribute('aria-hidden', 'true');
   $('#scrim').hidden = true;
-  if (state.lastFocus && typeof state.lastFocus.focus === 'function') state.lastFocus.focus();
+  const target = state.lastFocus;
+  state.lastFocus = null;
+  if (target && typeof target.focus === 'function' && document.contains(target)) target.focus();
 }
 
 /* ── gate ──────────────────────────────────────────────────────────────── */
@@ -1383,6 +1635,7 @@ function bind() {
   });
 
   document.addEventListener('keydown', (event) => {
+    trapDrawerFocus(event);
     if (event.key === 'Escape' && $('#drawer').classList.contains('is-open')) closeDrawer();
     if (event.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
       if (state.view === 'reviews') {

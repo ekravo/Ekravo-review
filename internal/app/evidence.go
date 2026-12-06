@@ -8,6 +8,7 @@ import (
 	"github.com/ekravo/Ekravo-review/v2/internal/llm"
 	"github.com/ekravo/Ekravo-review/v2/internal/research"
 	"github.com/ekravo/Ekravo-review/v2/internal/review"
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 // verifyFindings runs the tool-use step: the model asks for web lookups on
@@ -143,26 +144,18 @@ func lookupFinding(q review.ResearchQuery, candidates []review.Finding, position
 }
 
 func convertEvidence(r *research.Result) review.Evidence {
-	ev := review.Evidence{Query: r.Query, Answer: truncate(r.Answer, 1200)}
+	ev := review.Evidence{Query: r.Query, Answer: textutil.Truncate(strings.TrimSpace(r.Answer), 1200)}
 	for _, s := range r.Sources {
 		if s.URL == "" {
 			continue
 		}
 		ev.Sources = append(ev.Sources, review.Source{
 			Title: s.Title, URL: s.URL, Score: s.Score,
-			Snippet: truncate(s.Content, 500),
+			Snippet: textutil.Truncate(strings.TrimSpace(s.Content), 500),
 		})
 		if len(ev.Sources) == 3 {
 			break
 		}
 	}
 	return ev
-}
-
-func truncate(s string, n int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }

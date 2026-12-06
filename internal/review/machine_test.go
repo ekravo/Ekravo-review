@@ -109,8 +109,11 @@ func TestPartialApprovalCalloutIsNotGreen(t *testing.T) {
 	if strings.Contains(out, "Safe to merge") {
 		t.Errorf("partial review must not claim safe to merge:\n%s", out)
 	}
-	if !strings.Contains(out, "Not all green yet") {
+	if !strings.Contains(out, "> [!IMPORTANT]") {
 		t.Errorf("partial review must warn:\n%s", out)
+	}
+	if strings.Contains(out, "**Approved**") {
+		t.Errorf("partial review must not headline Approved:\n%s", out)
 	}
 	m := extractMachine(t, out)
 	if m.Status != StatusIncomplete || m.Coverage.Complete {
@@ -124,7 +127,10 @@ func TestSuggestionsCalloutStopsFixLoops(t *testing.T) {
 		Findings: []Finding{{File: "a.go", Line: 2, Severity: Low, Category: "quality", Title: "nit", Fix: "x"}},
 		Verdict:  Decide([]Finding{{Severity: Low}}, "high"),
 	})
-	if !strings.Contains(out, "do not push further commits") {
+	if !strings.Contains(out, "> [!NOTE]") {
+		t.Errorf("suggestions should use a NOTE callout:\n%s", out)
+	}
+	if !strings.Contains(out, "The notes below are optional") {
 		t.Errorf("suggestions callout must tell agents to stop:\n%s", out)
 	}
 	m := extractMachine(t, out)
@@ -169,7 +175,7 @@ func TestResolvedIDsRendered(t *testing.T) {
 		SinceSHA:    "prevsha",
 		ResolvedIDs: []string{"f-abc123"},
 	})
-	if !strings.Contains(out, "1 finding(s) from the previous round are resolved") {
+	if !strings.Contains(out, "1 previous finding resolved") {
 		t.Errorf("resolved note missing:\n%s", out)
 	}
 	m := extractMachine(t, out)
@@ -199,5 +205,28 @@ func TestFailureBlockParses(t *testing.T) {
 	}
 	if m.Status != "error" || m.PR != 9 || m.Error == "" {
 		t.Fatalf("failure block = %+v", m)
+	}
+}
+
+func TestFailureBlockNeutralizesTerminator(t *testing.T) {
+	body := FailureBlock(3, "o/r", "bad --> upstream")
+	start := strings.Index(body, machineMarker)
+	if start < 0 {
+		t.Fatalf("no marker: %s", body)
+	}
+	rest := body[start+len(machineMarker):]
+	end := strings.Index(rest, "-->")
+	if end < 0 {
+		t.Fatalf("failure block did not close:\n%s", body)
+	}
+	var m struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rest[:end])), &m); err != nil {
+		t.Fatalf("failure block invalid after neutralization: %v\n%s", err, rest[:end])
+	}
+	if !strings.Contains(m.Error, "-- >") {
+		t.Errorf("error should neutralize -->, got %q", m.Error)
 	}
 }

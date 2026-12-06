@@ -16,20 +16,58 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ekravo/Ekravo-review/v2/internal/config"
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 const userAgent = "ekravo-review-v2 (+https://github.com/ekravo/Ekravo-review)"
 
+const (
+	// defaultMaxResponseBytes bounds a normal JSON response body.
+	defaultMaxResponseBytes int64 = 16 << 20
+	// blobMaxResponseBytes bounds a git blob response. GitHub allows blobs up
+	// to 100 MB and the JSON envelope carries that as base64, so the body can be
+	// roughly a third larger than the file itself.
+	blobMaxResponseBytes int64 = 160 << 20
+	// maxAttempts is the total number of tries for a retryable request.
+	maxAttempts = 3
+	// sharedCallTimeout bounds work one goroutine performs on behalf of every
+	// caller coalesced behind it. It is deliberately independent of the
+	// leader's own context: a cancelled leader must not fail its waiters.
+	sharedCallTimeout = 30 * time.Second
+)
+
 // ErrNotFound is returned for HTTP 404.
 var ErrNotFound = errors.New("not found")
+
+// ErrUnsupportedEncoding is returned when GitHub answers with a file encoding
+// this client cannot decode.
+var ErrUnsupportedEncoding = errors.New("github: unsupported file encoding")
+
+// ErrMissingContent is returned when GitHub returns no inline file content and
+// no blob sha to fall back to. It is never replaced by silently returning empty
+// bytes.
+var ErrMissingContent = errors.New("github: file content unavailable")
+
+// ErrTreeTruncated is returned by ListTree when GitHub truncates a recursive
+// tree because the repository exceeds its entry limit. Callers must fall back to
+// another fetch strategy rather than treat the listing as complete.
+var ErrTreeTruncated = errors.New("github: tree truncated")
+
+// errResponseTooLarge is returned when a response body exceeds the size cap for
+// the request. It is a distinct error so a truncated or corrupt payload is
+// never mistaken for a response that hit the limit.
+var errResponseTooLarge = errors.New("github: response exceeds size limit")
 
 // Error is a non-2xx GitHub response.
 type Error struct {
@@ -54,9 +92,18 @@ type Client struct {
 	// the repo, so one App can serve several accounts without a pin.
 	installationID int64
 
-	mu     sync.Mutex
-	tokens map[int64]installationToken
-	repos  map[string]installationRef
+	// log receives rate-limit warnings. It defaults to slog.Default when unset.
+	log *slog.Logger
+
+	// rateLimited counts every rate-limited response the client has seen,
+	// whether or not the request was retried.
+	rateLimited atomic.Int64
+
+	mu        sync.Mutex
+	tokens    map[int64]installationToken
+	repos     map[string]installationRef
+	minting   map[int64]*tokenMint
+	resolving map[string]*installationResolve
 }
 
 type installationToken struct {
@@ -69,9 +116,40 @@ type installationRef struct {
 	expires time.Time
 }
 
+// tokenMint is one in-flight installation-token request. Concurrent callers
+// wait on done instead of minting a second token.
+type tokenMint struct {
+	done chan struct{}
+	tok  installationToken
+	err  error
+}
+
+// installationResolve is one in-flight repo -> installation lookup.
+type installationResolve struct {
+	done chan struct{}
+	id   int64
+	err  error
+}
+
 // BaseURL returns the REST API base URL without a trailing slash. Callers use
 // it to derive the web host for clone URLs on GitHub Enterprise.
 func (c *Client) BaseURL() string { return c.baseURL }
+
+// SetLogger routes rate-limit warnings through log. Call it before the client
+// is shared; a nil logger falls back to slog.Default.
+func (c *Client) SetLogger(log *slog.Logger) { c.log = log }
+
+// RateLimitRetries reports how many rate-limited (403 with no remaining quota,
+// or 429) responses the client has seen. It is a monotonically increasing
+// counter suitable for a metric.
+func (c *Client) RateLimitRetries() int64 { return c.rateLimited.Load() }
+
+func (c *Client) logger() *slog.Logger {
+	if c.log != nil {
+		return c.log
+	}
+	return slog.Default()
+}
 
 // New builds a client from either a personal token or App credentials.
 func New(cfg config.GitHub) (*Client, error) {
@@ -80,9 +158,14 @@ func New(cfg config.GitHub) (*Client, error) {
 		token:          cfg.Token,
 		appID:          cfg.AppID,
 		installationID: cfg.InstallationID,
-		http:           &http.Client{Timeout: 60 * time.Second},
-		tokens:         map[int64]installationToken{},
-		repos:          map[string]installationRef{},
+		http: &http.Client{
+			Timeout:       60 * time.Second,
+			CheckRedirect: checkRedirect,
+		},
+		tokens:    map[int64]installationToken{},
+		repos:     map[string]installationRef{},
+		minting:   map[int64]*tokenMint{},
+		resolving: map[string]*installationResolve{},
 	}
 	if cfg.AppID != 0 && cfg.PrivateKeyPEM != "" {
 		key, err := ParsePrivateKey(cfg.PrivateKeyPEM)
@@ -95,6 +178,19 @@ func New(cfg config.GitHub) (*Client, error) {
 		return nil, errors.New("github: no credentials")
 	}
 	return c, nil
+}
+
+// checkRedirect keeps a token-bearing request from being followed into
+// cleartext: every request carries the installation token (or the App JWT), so
+// a 30x to an http:// host that is not loopback is refused instead of sent.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("github: stopped after 10 redirects")
+	}
+	if !config.GitHubRedirectAllowed(req.URL) {
+		return fmt.Errorf("github: refusing redirect to %s (https required for a non-loopback host)", req.URL.Redacted())
+	}
+	return nil
 }
 
 // ParsePrivateKey accepts PKCS#1 and PKCS#8 PEM keys.
@@ -158,8 +254,44 @@ func (c *Client) installationForRepo(ctx context.Context, repo string) (int64, e
 		c.mu.Unlock()
 		return ref.id, nil
 	}
+	if call, ok := c.resolving[key]; ok {
+		// Another goroutine is already resolving this repo; wait for its answer
+		// instead of repeating the JWT-authenticated lookup.
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.id, call.err
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	call := &installationResolve{done: make(chan struct{})}
+	c.resolving[key] = call
 	c.mu.Unlock()
 
+	// The result is shared with every waiter, so the lookup must not inherit
+	// this caller's cancellation: a leader whose request was cancelled would
+	// otherwise fail waiters that still have a healthy context.
+	workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedCallTimeout)
+	defer cancel()
+
+	id, err := c.resolveInstallation(workCtx, repo)
+
+	c.mu.Lock()
+	delete(c.resolving, key)
+	if err == nil {
+		c.repos[key] = installationRef{id: id, expires: time.Now().Add(installationCacheTTL)}
+	}
+	c.mu.Unlock()
+
+	call.id, call.err = id, err
+	close(call.done)
+	return id, err
+}
+
+// resolveInstallation performs the actual repo -> installation lookup. Callers
+// must serialize it per repo through installationForRepo.
+func (c *Client) resolveInstallation(ctx context.Context, repo string) (int64, error) {
 	jwt, err := c.jwt()
 	if err != nil {
 		return 0, err
@@ -178,10 +310,6 @@ func (c *Client) installationForRepo(ctx context.Context, repo string) (int64, e
 	if out.ID == 0 {
 		return 0, fmt.Errorf("github: empty installation for %s", repo)
 	}
-
-	c.mu.Lock()
-	c.repos[key] = installationRef{id: out.ID, expires: time.Now().Add(installationCacheTTL)}
-	c.mu.Unlock()
 	return out.ID, nil
 }
 
@@ -191,11 +319,46 @@ func (c *Client) installationToken(ctx context.Context, id int64) (string, error
 		c.mu.Unlock()
 		return tok.value, nil
 	}
+	if call, ok := c.minting[id]; ok {
+		// Another goroutine is already minting this token; wait for its result
+		// instead of firing a second POST.
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.tok.value, call.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	call := &tokenMint{done: make(chan struct{})}
+	c.minting[id] = call
 	c.mu.Unlock()
 
+	// See installationForRepo: the mint serves every waiter, so it runs on a
+	// context detached from this caller's cancellation, with a bounded timeout.
+	workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedCallTimeout)
+	defer cancel()
+
+	tok, err := c.mintInstallationToken(workCtx, id)
+
+	c.mu.Lock()
+	delete(c.minting, id)
+	if err == nil {
+		c.tokens[id] = tok
+	}
+	c.mu.Unlock()
+
+	call.tok, call.err = tok, err
+	close(call.done)
+	return tok.value, err
+}
+
+// mintInstallationToken performs the actual token POST. Callers must serialize
+// it per installation through installationToken.
+func (c *Client) mintInstallationToken(ctx context.Context, id int64) (installationToken, error) {
 	jwt, err := c.jwt()
 	if err != nil {
-		return "", err
+		return installationToken{}, err
 	}
 
 	var out struct {
@@ -204,20 +367,17 @@ func (c *Client) installationToken(ctx context.Context, id int64) (string, error
 	}
 	path := fmt.Sprintf("/app/installations/%d/access_tokens", id)
 	if err := c.do(ctx, http.MethodPost, path, nil, &out, jwt); err != nil {
-		return "", fmt.Errorf("create installation token: %w", err)
+		return installationToken{}, fmt.Errorf("create installation token: %w", err)
 	}
 	if out.Token == "" {
-		return "", errors.New("github: empty installation token")
+		return installationToken{}, errors.New("github: empty installation token")
 	}
 
 	expiry := out.ExpiresAt
 	if expiry.IsZero() {
 		expiry = time.Now().Add(50 * time.Minute)
 	}
-	c.mu.Lock()
-	c.tokens[id] = installationToken{value: out.Token, expiry: expiry.Add(-2 * time.Minute)}
-	c.mu.Unlock()
-	return out.Token, nil
+	return installationToken{value: out.Token, expiry: expiry.Add(-2 * time.Minute)}, nil
 }
 
 // installations lists every account the App is installed on.
@@ -269,6 +429,10 @@ func (c *Client) jwt() (string, error) {
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body, out any) error {
+	return c.requestLimited(ctx, method, path, body, out, defaultMaxResponseBytes)
+}
+
+func (c *Client) requestLimited(ctx context.Context, method, path string, body, out any, maxBytes int64) error {
 	var (
 		token string
 		err   error
@@ -281,7 +445,7 @@ func (c *Client) request(ctx context.Context, method, path string, body, out any
 	if err != nil {
 		return err
 	}
-	return c.do(ctx, method, path, body, out, token)
+	return c.doRequest(ctx, method, path, body, out, token, retryableMethod(method), maxBytes)
 }
 
 // repoFromPath extracts owner/repo from the REST paths this client builds.
@@ -296,7 +460,25 @@ func repoFromPath(p string) string {
 	return parts[0] + "/" + parts[1]
 }
 
+// retryableMethod reports whether a request may be retried without risking a
+// duplicate write. Only GET and HEAD are safe by default: a 502 on
+// POST /pulls/{n}/reviews may arrive after GitHub already created the review.
+func retryableMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return true
+	}
+	return false
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body, out any, token string) error {
+	return c.doRequest(ctx, method, path, body, out, token, retryableMethod(method), defaultMaxResponseBytes)
+}
+
+func (c *Client) doRequest(ctx context.Context, method, path string, body, out any, token string, allowRetry bool, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxResponseBytes
+	}
 	var payload []byte
 	if body != nil {
 		var err error
@@ -306,8 +488,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any, tok
 		}
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(payload))
 		if err != nil {
 			return err
@@ -326,10 +507,15 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any, tok
 		if err != nil {
 			return err
 		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		// Read one byte past the cap so an oversized body is rejected instead
+		// of being handed to the decoder as truncated JSON.
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
 			return readErr
+		}
+		if int64(len(data)) > maxBytes {
+			return fmt.Errorf("%w: %s %s returned more than %d bytes", errResponseTooLarge, method, path, maxBytes)
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -345,22 +531,66 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any, tok
 			return ErrNotFound
 		}
 
-		apiErr := &Error{Status: resp.StatusCode, Message: truncate(string(data), 300)}
-		lastErr = apiErr
+		apiErr := &Error{Status: resp.StatusCode, Message: textutil.Truncate(string(data), 300)}
 
-		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		if resp.StatusCode == http.StatusForbidden &&
-			strings.Contains(strings.ToLower(string(data)), "secondary rate limit") {
-			retry = true
+		if wait, limited := rateLimitWait(resp, data, attempt); limited {
+			// Count and log every rate-limit response, retried or not, so the
+			// condition is observable.
+			c.rateLimited.Add(1)
+			c.logger().Warn("github rate limited",
+				"method", method, "path", path, "status", resp.StatusCode,
+				"wait", wait.String(), "retried", allowRetry && attempt < maxAttempts-1,
+				"total", c.rateLimited.Load())
+			if !allowRetry || attempt == maxAttempts-1 {
+				return apiErr
+			}
+			if err := sleep(ctx, wait); err != nil {
+				return err
+			}
+			continue
 		}
-		if !retry || attempt == 2 {
-			return apiErr
+
+		if resp.StatusCode >= 500 && allowRetry {
+			if attempt == maxAttempts-1 {
+				return apiErr
+			}
+			if err := sleep(ctx, backoff(attempt, resp.Header.Get("Retry-After"))); err != nil {
+				return err
+			}
+			continue
 		}
-		if err := sleep(ctx, backoff(attempt, resp.Header.Get("Retry-After"))); err != nil {
-			return err
-		}
+
+		// Non-idempotent requests are never retried: a retried write could create
+		// a duplicate review or comment.
+		return apiErr
 	}
-	return lastErr
+	// Unreachable in practice: every iteration above either returns or
+	// continues, and the continue branches are guarded by
+	// attempt < maxAttempts-1, so the final iteration always returns. Go's
+	// terminating-statement rules cannot prove that for a conditional loop, so
+	// a trailing return is required to compile. It stays as a defensive
+	// fallback rather than a real error path.
+	return &Error{Status: 0, Message: "github: retries exhausted"}
+}
+
+// rateLimitWait reports whether resp is a rate-limit rejection and how long to
+// wait before retrying.
+func rateLimitWait(resp *http.Response, body []byte, attempt int) (time.Duration, bool) {
+	retryAfter := resp.Header.Get("Retry-After")
+	remaining := resp.Header.Get("X-RateLimit-Remaining")
+
+	limited := false
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		limited = true
+	case http.StatusForbidden:
+		limited = remaining == "0" || retryAfter != "" ||
+			strings.Contains(strings.ToLower(string(body)), "secondary rate limit")
+	}
+	if !limited {
+		return 0, false
+	}
+	return backoff(attempt, retryAfter), true
 }
 
 func backoff(attempt int, retryAfter string) time.Duration {
@@ -444,12 +674,14 @@ type ReviewRequest struct {
 
 // IssueComment is a PR conversation comment.
 type IssueComment struct {
-	ID        int64     `json:"id"`
-	Body      string    `json:"body"`
-	HTMLURL   string    `json:"html_url"`
-	IssueURL  string    `json:"issue_url"`
-	CreatedAt time.Time `json:"created_at"`
-	User      struct {
+	ID                int64     `json:"id"`
+	Body              string    `json:"body"`
+	HTMLURL           string    `json:"html_url"`
+	IssueURL          string    `json:"issue_url"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	AuthorAssociation string    `json:"author_association"`
+	User              struct {
 		Login string `json:"login"`
 	} `json:"user"`
 }
@@ -583,19 +815,53 @@ func (c *Client) ListChangedFiles(ctx context.Context, repo string, number int) 
 	return all, nil
 }
 
+// compareFilesMax is GitHub's documented cap on files returned by the compare
+// endpoint.
+const compareFilesMax = 300
+
+// comparePageSize is the largest per_page GitHub honours for compare.
+const comparePageSize = 100
+
 // CompareFiles returns files changed between two commits.
+//
+// GitHub caps the compare endpoint at 300 files and paginates with page /
+// per_page, so the loop stops on a short page, at the 300-file cap, or when a
+// page adds nothing new. Entries are deduped by filename because GitHub can
+// repeat a file across pages when the diff is large.
 func (c *Client) CompareFiles(ctx context.Context, repo, base, head string) ([]ChangedFile, error) {
-	var all []ChangedFile
-	for page := 1; page <= 30; page++ {
+	all := make([]ChangedFile, 0, comparePageSize)
+	seen := make(map[string]struct{}, comparePageSize)
+
+	for page := 1; len(all) < compareFilesMax; page++ {
 		var out struct {
 			Files []ChangedFile `json:"files"`
 		}
-		path := fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=100&page=%d", repo, base, head, page)
+		path := fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=%d&page=%d",
+			repo, base, head, comparePageSize, page)
 		if err := c.request(ctx, http.MethodGet, path, nil, &out); err != nil {
 			return nil, err
 		}
-		all = append(all, out.Files...)
-		if len(out.Files) < 100 {
+
+		added := 0
+		for _, f := range out.Files {
+			key := f.Filename
+			if key == "" {
+				key = f.PreviousFilename
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			all = append(all, f)
+			added++
+			if len(all) >= compareFilesMax {
+				break
+			}
+		}
+
+		// A short page means the last page; a page with nothing new means the
+		// server is ignoring `page` and would repeat itself forever.
+		if len(out.Files) < comparePageSize || added == 0 {
 			break
 		}
 	}
@@ -678,25 +944,127 @@ func (c *Client) ListIssueComments(ctx context.Context, repo string, since time.
 	return all, nil
 }
 
-// GetFile reads a repository file at the default branch.
-func (c *Client) GetFile(ctx context.Context, repo, path string) ([]byte, error) {
+// GetPermission returns the repository permission level for a user. It uses
+// GitHub's collaborator permission endpoint and returns one of "admin",
+// "write", "read", or "none". The endpoint responds 404 for non-collaborators
+// instead of "none", so a 404 is normalized to "none".
+//
+// Both arguments become URL path segments, so they are validated before use:
+// repo must be a plain owner/repo (url.PathEscape leaves "/" intact, so it
+// cannot be the only defence) and user must be a single segment. Invalid input
+// is an error, not "none", so a caller fails closed instead of silently
+// granting or denying access.
+func (c *Client) GetPermission(ctx context.Context, repo, user string) (string, error) {
+	if repo == "" || user == "" {
+		return "none", nil
+	}
+	if !config.ValidRepoName(repo) {
+		return "", fmt.Errorf("github: GetPermission: invalid repository %q", repo)
+	}
+	if !validPathSegment(user) {
+		return "", fmt.Errorf("github: GetPermission: invalid user %q", user)
+	}
 	var out struct {
-		Content  string `json:"content"`
-		Encoding string `json:"encoding"`
+		Permission string `json:"permission"`
+		User       struct {
+			Login string `json:"login"`
+		} `json:"user"`
 	}
-	if err := c.request(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/contents/%s", repo, path), nil, &out); err != nil {
-		return nil, err
+	err := c.request(ctx, http.MethodGet,
+		fmt.Sprintf("/repos/%s/collaborators/%s/permission",
+			url.PathEscape(repo), url.PathEscape(user)), nil, &out)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "none", nil
+		}
+		return "", err
 	}
-	if out.Encoding != "base64" {
-		return []byte(out.Content), nil
+	if out.Permission == "" {
+		return "none", nil
 	}
-	cleaned := strings.ReplaceAll(out.Content, "\n", "")
-	return base64.StdEncoding.DecodeString(cleaned)
+	return strings.ToLower(out.Permission), nil
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+// validPathSegment reports whether s can be interpolated into a single URL path
+// segment without changing the path or the query string.
+func validPathSegment(s string) bool {
+	if s == "" || s != strings.TrimSpace(s) || len(s) > 100 {
+		return false
 	}
-	return s[:n] + "…"
+	if strings.ContainsAny(s, "/?#\\%") || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		// GitHub logins are alphanumerics and hyphens; anything else is either
+		// unsafe in a path or not a login at all.
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// contentResponse is the shared shape of the contents API and the blob API.
+type contentResponse struct {
+	Content  string `json:"content"`
+	Encoding string `json:"encoding"`
+	SHA      string `json:"sha"`
+	Size     int    `json:"size"`
+}
+
+// GetFile reads a repository file at the default branch.
+func (c *Client) GetFile(ctx context.Context, repo, path string) ([]byte, error) {
+	var out contentResponse
+	if err := c.request(ctx, http.MethodGet, "/repos/"+repo+"/contents/"+escapeContentPath(path), nil, &out); err != nil {
+		return nil, err
+	}
+	return c.decodeContent(ctx, repo, path, out)
+}
+
+// decodeContent turns a contents or blob payload into file bytes. GitHub omits
+// inline content for files it will not inline (encoding "none", for files over
+// 1 MB or binaries), so those are re-fetched from the blob endpoint. It never
+// returns empty bytes for a file it could not read.
+func (c *Client) decodeContent(ctx context.Context, repo, filePath string, out contentResponse) ([]byte, error) {
+	switch strings.ToLower(out.Encoding) {
+	case "base64":
+		decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(out.Content, "\n", ""))
+		if err == nil {
+			return decoded, nil
+		}
+		// A truncated or corrupt inline payload is recoverable through the blob
+		// endpoint when the response carried a sha.
+		if out.SHA == "" {
+			return nil, fmt.Errorf("%w: decode %s: %v", ErrMissingContent, filePath, err)
+		}
+	case "none", "":
+		// Fall through to the blob endpoint below.
+	default:
+		return nil, fmt.Errorf("%w: %q for %s", ErrUnsupportedEncoding, out.Encoding, filePath)
+	}
+
+	if out.SHA == "" {
+		return nil, fmt.Errorf("%w: %s has no blob sha (encoding %q, size %d)",
+			ErrMissingContent, filePath, out.Encoding, out.Size)
+	}
+	return c.getBlob(ctx, repo, out.SHA)
+}
+
+// getBlob fetches a git blob by sha and decodes its base64 content.
+func (c *Client) getBlob(ctx context.Context, repo, sha string) ([]byte, error) {
+	var out contentResponse
+	path := fmt.Sprintf("/repos/%s/git/blobs/%s", repo, url.PathEscape(sha))
+	if err := c.requestLimited(ctx, http.MethodGet, path, nil, &out, blobMaxResponseBytes); err != nil {
+		return nil, err
+	}
+	if strings.ToLower(out.Encoding) != "base64" {
+		return nil, fmt.Errorf("%w: blob %s encoding %q", ErrUnsupportedEncoding, sha, out.Encoding)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(out.Content, "\n", ""))
+	if err != nil {
+		return nil, fmt.Errorf("decode blob %s: %w", sha, err)
+	}
+	return decoded, nil
 }

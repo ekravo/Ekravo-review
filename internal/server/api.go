@@ -1,19 +1,228 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ekravo/Ekravo-review/v2/internal/review"
 	"github.com/ekravo/Ekravo-review/v2/internal/store"
 	"github.com/ekravo/Ekravo-review/v2/internal/version"
 )
 
-const sessionCookie = "ekravo_dash"
+const (
+	sessionCookie = "ekravo_dash"
+	// sessionTTL bounds how long a dashboard login stays valid. Logging out (or
+	// restarting the process) revokes it sooner.
+	sessionTTL = 7 * 24 * time.Hour
+	// maxSessions caps the in-memory session map so a login flood cannot grow
+	// it without bound.
+	maxSessions = 4096
+)
+
+// errSessionLimit is returned when the session map is full.
+var errSessionLimit = errors.New("too many active dashboard sessions")
+
+const (
+	// loginFailureLimit is how many failed logins one client may make inside
+	// loginFailureWindow before POST /api/session answers 429. A 32-byte random
+	// token is not brute-forceable anyway; this bounds the damage from a weak
+	// operator-chosen one and keeps the constant-time compare off the hot path.
+	loginFailureLimit  = 10
+	loginFailureWindow = time.Minute
+	// maxLoginTracked caps the failure map so a distributed flood cannot grow
+	// it without bound.
+	maxLoginTracked = 4096
+)
+
+// failureLimiter counts failed login attempts per client key inside a sliding
+// window. It is a hardening control, not an authentication boundary: keys come
+// from the connection's remote address, never from a spoofable header.
+type failureLimiter struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	limit   int
+	window  time.Duration
+	max     int
+	entries map[string]loginWindow
+}
+
+type loginWindow struct {
+	start time.Time
+	count int
+}
+
+func newFailureLimiter(limit int, window time.Duration) *failureLimiter {
+	if limit <= 0 {
+		limit = loginFailureLimit
+	}
+	if window <= 0 {
+		window = loginFailureWindow
+	}
+	return &failureLimiter{
+		now:     time.Now,
+		limit:   limit,
+		window:  window,
+		max:     maxLoginTracked,
+		entries: map[string]loginWindow{},
+	}
+}
+
+// allow reports whether key may attempt a login now.
+func (l *failureLimiter) allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.pruneLocked(now)
+	w, ok := l.entries[key]
+	if !ok {
+		return true
+	}
+	return w.count < l.limit
+}
+
+// fail records a failed attempt for key.
+func (l *failureLimiter) fail(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.pruneLocked(now)
+	w, ok := l.entries[key]
+	if !ok || now.Sub(w.start) >= l.window {
+		w = loginWindow{start: now}
+	}
+	w.count++
+	l.entries[key] = w
+	if len(l.entries) > l.max {
+		l.shedLocked()
+	}
+}
+
+// reset clears the counter for a successful login.
+func (l *failureLimiter) reset(key string) {
+	l.mu.Lock()
+	delete(l.entries, key)
+	l.mu.Unlock()
+}
+
+func (l *failureLimiter) pruneLocked(now time.Time) {
+	for key, w := range l.entries {
+		if now.Sub(w.start) >= l.window {
+			delete(l.entries, key)
+		}
+	}
+}
+
+// shedLocked drops the oldest window so the map stays bounded.
+func (l *failureLimiter) shedLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for key, w := range l.entries {
+		if oldestKey == "" || w.start.Before(oldest) {
+			oldestKey, oldest = key, w.start
+		}
+	}
+	delete(l.entries, oldestKey)
+}
+
+// session is one authenticated dashboard login. The admin token is never sent
+// to the browser: the cookie carries an opaque random ID and the token stays
+// server-side, bound to that ID and to an expiry.
+type session struct {
+	token   string
+	expires time.Time
+}
+
+// sessionStore holds live dashboard sessions in memory. Restarting the process
+// revokes every session, which is the safest default for an admin surface.
+type sessionStore struct {
+	mu       sync.Mutex
+	now      func() time.Time
+	ttl      time.Duration
+	max      int
+	sessions map[string]session
+}
+
+func newSessionStore(ttl time.Duration, max int) *sessionStore {
+	if ttl <= 0 {
+		ttl = sessionTTL
+	}
+	if max <= 0 {
+		max = maxSessions
+	}
+	return &sessionStore{now: time.Now, ttl: ttl, max: max, sessions: map[string]session{}}
+}
+
+// create mints an opaque session ID for token and returns its expiry.
+func (st *sessionStore) create(token string) (string, time.Time, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", time.Time{}, err
+	}
+	id := hex.EncodeToString(raw[:])
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.now()
+	st.pruneLocked(now)
+	if len(st.sessions) >= st.max {
+		return "", time.Time{}, errSessionLimit
+	}
+	expires := now.Add(st.ttl)
+	st.sessions[id] = session{token: token, expires: expires}
+	return id, expires, nil
+}
+
+// lookup returns the live session for id, dropping it when it has expired.
+func (st *sessionStore) lookup(id string) (session, bool) {
+	if id == "" {
+		return session{}, false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	s, ok := st.sessions[id]
+	if !ok {
+		return session{}, false
+	}
+	if !st.now().Before(s.expires) {
+		delete(st.sessions, id)
+		return session{}, false
+	}
+	return s, true
+}
+
+// revoke drops a session so a copied cookie stops working immediately.
+func (st *sessionStore) revoke(id string) {
+	if id == "" {
+		return
+	}
+	st.mu.Lock()
+	delete(st.sessions, id)
+	st.mu.Unlock()
+}
+
+func (st *sessionStore) len() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return len(st.sessions)
+}
+
+func (st *sessionStore) pruneLocked(now time.Time) {
+	for id, s := range st.sessions {
+		if !now.Before(s.expires) {
+			delete(st.sessions, id)
+		}
+	}
+}
 
 type runtimeInfo struct {
 	Mode                  string   `json:"mode"`
@@ -62,7 +271,7 @@ func (s *Server) runtimeInfo() runtimeInfo {
 		ContextFetch:          s.cfg.Context.Fetch,
 		ContextMaxChars:       s.cfg.Context.MaxChars,
 		ContextMaxTotalChars:  s.cfg.Context.MaxTotalChars,
-		DashboardAuth:         s.cfg.Dashboard.Token != "",
+		DashboardAuth:         s.dashboardOn && strings.TrimSpace(s.cfg.Dashboard.Token) != "",
 	}
 }
 
@@ -80,27 +289,37 @@ func providerFrom(baseURL string) (name, link string) {
 	return host, u.Scheme + "://" + u.Host
 }
 
+// authorized reports whether the request may reach an admin endpoint. A bearer
+// token is accepted directly (for scripts and /metrics); browsers present the
+// opaque session cookie minted by POST /api/session.
 func (s *Server) authorized(r *http.Request) bool {
-	token := s.cfg.Dashboard.Token
+	token := strings.TrimSpace(s.cfg.Dashboard.Token)
 	if token == "" {
-		return true
+		// Only reachable when the dashboard is loopback-only; New disables it
+		// otherwise.
+		return s.dashboardOn
 	}
-	supplied := ""
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		supplied = c.Value
-	}
-	if supplied == "" {
-		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-			supplied = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		supplied := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		if subtle.ConstantTimeCompare([]byte(supplied), []byte(token)) == 1 {
+			return true
 		}
 	}
-	return subtle.ConstantTimeCompare([]byte(supplied), []byte(token)) == 1
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return false
+	}
+	sess, ok := s.sessions.lookup(c.Value)
+	if !ok {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(sess.token), []byte(token)) == 1
 }
 
 func (s *Server) protect(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !s.cfg.Dashboard.Enabled {
+		if !s.dashboardOn {
 			http.NotFound(w, r)
 			return
 		}
@@ -108,8 +327,67 @@ func (s *Server) protect(h http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
+		// Second CSRF layer behind SameSite=Lax: a state-changing request from
+		// another origin is refused even if a browser starts sending cookies on
+		// it again.
+		if !sameOriginRequest(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+			return
+		}
 		h(w, r)
 	}
+}
+
+// stateChangingMethod reports whether method can mutate dashboard state.
+func stateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+// sameOriginRequest reports whether a state-changing request comes from the
+// dashboard's own origin. The check is skipped for safe methods and for
+// requests that carry neither Origin nor Referer (non-browser clients such as
+// curl and scripts, which a browser CSRF attack cannot forge).
+func sameOriginRequest(r *http.Request) bool {
+	if !stateChangingMethod(r.Method) {
+		return true
+	}
+	source := r.Header.Get("Origin")
+	if source == "" {
+		source = r.Header.Get("Referer")
+	}
+	if source == "" {
+		return true
+	}
+	u, err := url.Parse(source)
+	if err != nil || u.Host == "" {
+		// "null" (sandboxed iframe, file://) and unparseable values fail closed.
+		return false
+	}
+	return sameHost(u.Host, r.Host)
+}
+
+// sameHost compares two host[:port] values, ignoring case and a default port.
+func sameHost(a, b string) bool {
+	na, nb := normalizeRequestHost(a), normalizeRequestHost(b)
+	return na != "" && na == nb
+}
+
+func normalizeRequestHost(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	host, port, err := net.SplitHostPort(h)
+	if err != nil {
+		return strings.Trim(h, "[]")
+	}
+	host = strings.Trim(host, "[]")
+	switch port {
+	case "80", "443":
+		return host
+	}
+	return host + ":" + port
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -120,13 +398,21 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.cfg.Dashboard.Enabled {
+	if !s.dashboardOn {
 		http.NotFound(w, r)
 		return
 	}
 
+	token := strings.TrimSpace(s.cfg.Dashboard.Token)
 	switch r.Method {
 	case http.MethodPost:
+		// Throttle failed logins per client address before any compare runs.
+		client := clientKey(r)
+		if !s.logins.allow(client) {
+			w.Header().Set("Retry-After", strconv.Itoa(int(loginFailureWindow/time.Second)))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts"})
+			return
+		}
 		var body struct {
 			Token string `json:"token"`
 		}
@@ -135,9 +421,21 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 			return
 		}
-		if s.cfg.Dashboard.Token != "" &&
-			subtle.ConstantTimeCompare([]byte(body.Token), []byte(s.cfg.Dashboard.Token)) != 1 {
+		if token != "" &&
+			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(body.Token)), []byte(token)) != 1 {
+			s.logins.fail(client)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
+			return
+		}
+		s.logins.reset(client)
+		// Re-login replaces any session the browser already holds.
+		if c, err := r.Cookie(sessionCookie); err == nil {
+			s.sessions.revoke(c.Value)
+		}
+		id, expires, err := s.sessions.create(token)
+		if err != nil {
+			s.log.Error("dashboard session could not be created", "err", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "session unavailable"})
 			return
 		}
 		// TLS usually terminates at a reverse proxy, so trust the standard
@@ -145,15 +443,21 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookie,
-			Value:    s.cfg.Dashboard.Token,
+			Value:    id,
 			Path:     "/",
 			HttpOnly: true,
 			SameSite: http.SameSiteLaxMode,
 			Secure:   secure,
-			MaxAge:   7 * 24 * 60 * 60,
+			Expires:  expires,
+			MaxAge:   int(sessionTTL / time.Second),
 		})
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case http.MethodDelete:
+		// Logout: revoke server-side so the cookie value is useless even if it
+		// was copied before the browser dropped it.
+		if c, err := r.Cookie(sessionCookie); err == nil {
+			s.sessions.revoke(c.Value)
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, MaxAge: -1,
 		})
@@ -162,6 +466,17 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "POST, DELETE")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
+}
+
+// clientKey identifies the client for the login throttle. It uses the
+// connection's remote address only: X-Forwarded-For and friends are attacker
+// controlled and are deliberately never read.
+func clientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
@@ -258,7 +573,9 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]reviewListItem, 0, len(reviews))
 	for _, rv := range reviews {
-		items = append(items, reviewListItem{Review: rv, Severity: highestSeverity(rv.FindingsJSON)})
+		// max_severity is precomputed on write, so the list never reads the
+		// findings blob for any row.
+		items = append(items, reviewListItem{Review: rv, Severity: rv.MaxSeverity})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -276,27 +593,6 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 type reviewListItem struct {
 	store.Review
 	Severity string `json:"severity,omitempty"`
-}
-
-func highestSeverity(raw string) string {
-	if strings.TrimSpace(raw) == "" {
-		return ""
-	}
-	var findings []struct {
-		Severity string `json:"severity"`
-	}
-	if err := json.Unmarshal([]byte(raw), &findings); err != nil {
-		return ""
-	}
-	rank := map[string]int{"critical": 4, "high": 3, "medium": 2, "low": 1}
-	best, bestRank := "", 0
-	for _, f := range findings {
-		severity := strings.ToLower(strings.TrimSpace(f.Severity))
-		if rank[severity] > bestRank {
-			best, bestRank = severity, rank[severity]
-		}
-	}
-	return best
 }
 
 func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {

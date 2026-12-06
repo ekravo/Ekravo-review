@@ -14,12 +14,15 @@ import (
 
 // Symbol is one definition extracted from a source file.
 type Symbol struct {
-	Name      string `json:"name"`
-	Kind      string `json:"kind"` // function, method, class, type, ...
-	Line      int    `json:"line"`
-	EndLine   int    `json:"end_line"`
-	StartByte int    `json:"-"`
-	EndByte   int    `json:"-"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"` // function, method, class, type, ...
+	Line    int    `json:"line"`
+	EndLine int    `json:"end_line"`
+	// StartByte/EndByte are persisted with the parse result: the index derives
+	// each body (and therefore its SimHash) from these offsets, so a cache hit
+	// that dropped them would silently disable duplicate detection.
+	StartByte int    `json:"start_byte"`
+	EndByte   int    `json:"end_byte"`
 	Signature string `json:"signature,omitempty"`
 	Exported  bool   `json:"exported,omitempty"`
 	// Receiver is the receiver type name for a Go method, which lets the index
@@ -28,7 +31,10 @@ type Symbol struct {
 	// Methods lists the method names declared by an interface.
 	Methods []string `json:"methods,omitempty"`
 	SimHash uint64   `json:"-"`
-	Body    string   `json:"-"`
+	// BodyLen is the length of the symbol body in bytes. It is derived from
+	// StartByte/EndByte on every build (and therefore never persisted), so the
+	// index does not have to retain a copy of every body it hashes.
+	BodyLen int `json:"-"`
 }
 
 // Ref is a name use inside a file.
@@ -95,24 +101,39 @@ type Options struct {
 	Languages     []string
 	Learnings     bool
 	SimHash       bool
+	// MaxContextEntries bounds the in-memory index entries kept for already
+	// built repo@sha pairs. The least recently used entry is evicted first, so
+	// a long-lived process cannot grow without limit.
+	MaxContextEntries int
+	// ContextEntryTTL drops in-memory index entries older than this. Zero
+	// disables expiry.
+	ContextEntryTTL time.Duration
+	// MaxContextBytes bounds the bytes retained by the in-memory index entries,
+	// because a count cap alone allows MaxContextEntries x maxIndexBytes of
+	// resident memory. Entries are evicted least-recently-used first until the
+	// budget is met. Zero or less disables the byte budget.
+	MaxContextBytes int64
 }
 
 // DefaultOptions are safe production defaults.
 func DefaultOptions() Options {
 	return Options{
-		Fetch:         "auto",
-		CacheDir:      ".ekravo-context",
-		MaxChars:      10_000,
-		MaxTotalChars: 30_000,
-		MaxFiles:      8,
-		MaxFileKB:     512,
-		MaxRepoMB:     200,
-		CacheRows:     200_000,
-		RatioMax:      0.35,
-		MinDiffChars:  400,
-		Timeout:       20 * time.Second,
-		Workers:       0, // NumCPU, capped at 8
-		SimHash:       true,
+		Fetch:             "auto",
+		CacheDir:          ".ekravo-context",
+		MaxChars:          10_000,
+		MaxTotalChars:     30_000,
+		MaxFiles:          8,
+		MaxFileKB:         512,
+		MaxRepoMB:         200,
+		CacheRows:         200_000,
+		RatioMax:          0.35,
+		MinDiffChars:      400,
+		Timeout:           20 * time.Second,
+		Workers:           0, // NumCPU, capped at 8
+		SimHash:           true,
+		MaxContextEntries: defaultMaxContextEntries,
+		ContextEntryTTL:   30 * time.Minute,
+		MaxContextBytes:   defaultMaxContextBytes,
 	}
 }
 
@@ -163,6 +184,17 @@ type Index struct {
 	graph      map[int]map[int]float64
 	methodSets map[string]map[string]bool
 	typeDefs   map[string]typeDef
+
+	// testFiles and testHaystack are built once per index so TestsFor does not
+	// rescan every file (and re-lowercase every symbol name) per changed path.
+	// testHaystack[i] is the lowercase base name and symbol names of
+	// testFiles[i], joined by NUL.
+	testFiles    []int
+	testHaystack []string
+	// importIndex maps the final path segment of a directory, or of a file
+	// path without its extension, to the files it can resolve. It keeps
+	// ImportedFiles from scanning every file for every import string.
+	importIndex map[string][]int
 }
 
 // typeDef is where a named type is declared.

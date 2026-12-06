@@ -3,15 +3,13 @@ package server
 import (
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"strings"
 
+	"github.com/ekravo/Ekravo-review/v2/internal/config"
 	"github.com/ekravo/Ekravo-review/v2/internal/store"
 )
 
 const maxWatchRepos = 200
-
-var repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 // handleWatch reads and replaces the repository watch list.
 func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
@@ -28,6 +26,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "watch failed"})
 			return
 		}
+		watch.Repos = s.safeRepos(watch.Repos)
 		writeJSON(w, http.StatusOK, watch)
 
 	case http.MethodPut:
@@ -55,7 +54,9 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 			if repo == "" {
 				continue
 			}
-			if !repoNamePattern.MatchString(repo) {
+			// Watch names are interpolated into authenticated GitHub API
+			// paths, so reject anything that is not exactly owner/repo.
+			if !config.ValidRepoName(repo) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repository: " + repo})
 				return
 			}
@@ -81,4 +82,19 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) registerWatch(mux *http.ServeMux) {
 	mux.HandleFunc("/api/watch", s.protect(s.handleWatch))
+}
+
+// safeRepos drops watch-list entries that would be unsafe to put in a GitHub
+// API path. A corrupted settings row must not be able to steer authenticated
+// requests, so anything that fails validation is logged and ignored.
+func (s *Server) safeRepos(repos []string) []string {
+	out := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		if config.ValidRepoName(repo) {
+			out = append(out, repo)
+			continue
+		}
+		s.log.Warn("ignoring invalid watch-list repository", "repo", repo)
+	}
+	return out
 }

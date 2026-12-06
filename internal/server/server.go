@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +25,115 @@ import (
 )
 
 const maxWebhookBytes = 5 << 20
+
+const (
+	// deliveryTTL bounds how long a webhook delivery ID is remembered. GitHub
+	// redelivers within minutes; an hour is comfortably longer.
+	deliveryTTL = time.Hour
+	// maxDeliveries caps the dedupe map so a flood of unique deliveries cannot
+	// grow it without bound.
+	maxDeliveries = 4096
+)
+
+// deliveryCache remembers recently handled X-GitHub-Delivery IDs so a
+// redelivery of an event we already accepted is a no-op instead of a second
+// review.
+type deliveryCache struct {
+	mu        sync.Mutex
+	now       func() time.Time
+	ttl       time.Duration
+	max       int
+	seen      map[string]time.Time
+	lastSweep time.Time
+	sweeps    int
+}
+
+func newDeliveryCache(ttl time.Duration, max int) *deliveryCache {
+	if ttl <= 0 {
+		ttl = deliveryTTL
+	}
+	if max <= 0 {
+		max = maxDeliveries
+	}
+	return &deliveryCache{now: time.Now, ttl: ttl, max: max, seen: map[string]time.Time{}}
+}
+
+// claim records id and reports whether it is new. A duplicate returns false.
+func (c *deliveryCache) claim(id string) bool {
+	if id == "" {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	// The expiry pass is amortised: a full walk of the map runs at most once
+	// per ttl/4 instead of on every delivery, so a webhook flood is not
+	// serialised behind an O(len(seen)) scan per claim. Expired entries are
+	// still evicted within a quarter of the TTL, and the duplicate check below
+	// treats a stale entry as absent, so dedupe stays exact between sweeps.
+	if interval := c.sweepInterval(); c.lastSweep.IsZero() || now.Sub(c.lastSweep) > interval {
+		c.sweepLocked(now)
+		c.lastSweep = now
+	}
+	if at, dup := c.seen[id]; dup && now.Before(at.Add(c.ttl)) {
+		return false
+	}
+	if len(c.seen) >= c.max {
+		// Shed the oldest entry rather than growing past the cap.
+		var oldestKey string
+		var oldest time.Time
+		for key, at := range c.seen {
+			if oldestKey == "" || at.Before(oldest) {
+				oldestKey, oldest = key, at
+			}
+		}
+		delete(c.seen, oldestKey)
+	}
+	c.seen[id] = now
+	return true
+}
+
+// sweepInterval is how often the amortised expiry pass may run. A TTL shorter
+// than four nanoseconds falls back to a pass per claim.
+func (c *deliveryCache) sweepInterval() time.Duration {
+	if interval := c.ttl / 4; interval > 0 {
+		return interval
+	}
+	return c.ttl
+}
+
+// sweepLocked drops every entry whose TTL has elapsed. The caller holds mu.
+func (c *deliveryCache) sweepLocked(now time.Time) {
+	for key, at := range c.seen {
+		if !now.Before(at.Add(c.ttl)) {
+			delete(c.seen, key)
+		}
+	}
+	c.sweeps++
+}
+
+// sweepCount reports how many expiry passes have run. Test seam.
+func (c *deliveryCache) sweepCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sweeps
+}
+
+// forget drops id so a delivery we could not accept stays eligible for retry.
+func (c *deliveryCache) forget(id string) {
+	if id == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.seen, id)
+	c.mu.Unlock()
+}
+
+func (c *deliveryCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.seen)
+}
 
 // ErrQueueFull is returned by handlers when the bounded worker queue cannot
 // accept a delivery. The webhook endpoint turns it into 503 so GitHub retries.
@@ -43,10 +154,18 @@ type Metrics struct {
 type Handlers struct {
 	OnPullRequest  func(ctx context.Context, repo string, number int, sha string, draft bool) error
 	OnClosed       func(ctx context.Context, repo string, number int, merged bool) error
-	OnCommand      func(ctx context.Context, repo string, number int, command string) error
+	OnCommand      func(ctx context.Context, repo string, number int, command string, sender CommandSender) error
 	Ready          func(ctx context.Context) error
 	AvailableRepos func(ctx context.Context) ([]string, error)
 	Store          *store.Store
+}
+
+// CommandSender identifies the author of a command comment so the app can
+// authorize the request before doing any work.
+type CommandSender struct {
+	Login             string
+	AuthorAssociation string
+	IsBot             bool
 }
 
 // Server is the HTTP surface.
@@ -58,6 +177,12 @@ type Server struct {
 	store    *store.Store
 	srv      *http.Server
 	command  *regexp.Regexp
+	// dashboardOn is cfg.Dashboard.Enabled unless the dashboard would be
+	// exposed without a token, in which case it is switched off at startup.
+	dashboardOn bool
+	sessions    *sessionStore
+	deliveries  *deliveryCache
+	logins      *failureLimiter
 }
 
 // New builds the server. Call Start to listen.
@@ -68,12 +193,27 @@ func New(cfg *config.Config, log *slog.Logger, metrics *Metrics, handlers Handle
 	if metrics == nil {
 		metrics = &Metrics{}
 	}
+
+	dashboardOn := cfg.Dashboard.Enabled
+	if dashboardOn && strings.TrimSpace(cfg.Dashboard.Token) == "" && !config.IsLoopbackAddr(cfg.Bot.Address) {
+		// Fail closed: an unauthenticated dashboard can rewrite the watch list
+		// and read every review, so it must never listen on a public address.
+		dashboardOn = false
+		log.Error("dashboard disabled: DASHBOARD_TOKEN is empty and the listen address is not loopback",
+			"addr", cfg.Bot.Address,
+			"fix", "set DASHBOARD_TOKEN, bind ADDR to 127.0.0.1, or set DASHBOARD_ENABLED=false")
+	}
+
 	s := &Server{
-		cfg:      cfg,
-		log:      log,
-		metrics:  metrics,
-		handlers: handlers,
-		store:    handlers.Store,
+		cfg:         cfg,
+		log:         log,
+		metrics:     metrics,
+		handlers:    handlers,
+		store:       handlers.Store,
+		dashboardOn: dashboardOn,
+		sessions:    newSessionStore(sessionTTL, maxSessions),
+		deliveries:  newDeliveryCache(deliveryTTL, maxDeliveries),
+		logins:      newFailureLimiter(loginFailureLimit, loginFailureWindow),
 		command: regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(cfg.Bot.Handle) +
 			`\s+(review|explain|summarize|recheck|learn|forget|learnings)\b([^\n]*)`),
 	}
@@ -83,7 +223,7 @@ func New(cfg *config.Config, log *slog.Logger, metrics *Metrics, handlers Handle
 	mux.HandleFunc("/readyz", s.handleReady)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	s.registerAPI(mux)
-	if cfg.Dashboard.Enabled {
+	if s.dashboardOn {
 		mux.Handle("/", webui.Handler())
 	}
 
@@ -135,7 +275,14 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.Dashboard.Token != "" && !s.authorized(r) {
+	// Metrics are part of the admin surface: a dashboard that is switched off
+	// (no token on a public bind, or DASHBOARD_ENABLED=false) must not expose
+	// webhook and review counters to the internet either.
+	if !s.dashboardOn {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.TrimSpace(s.cfg.Dashboard.Token) != "" && !s.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="metrics"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -160,9 +307,33 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	s.metrics.Webhooks.Add(1)
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
+	delivery := strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
+	signature := strings.TrimSpace(r.Header.Get("X-Hub-Signature-256"))
+
+	// Reject before touching the body. An unsigned request must never be
+	// buffered, hashed, or parsed: that is the cheapest possible refusal and it
+	// keeps the JSON decoder away from unauthenticated input.
+	if strings.TrimSpace(s.cfg.Bot.WebhookSecret) == "" || signature == "" {
+		s.metrics.Rejected.Add(1)
+		s.log.Warn("rejected webhook: missing signature", "delivery", delivery)
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	if r.ContentLength > maxWebhookBytes {
+		s.metrics.Rejected.Add(1)
+		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	// Hash while buffering so the HMAC covers exactly the bytes that are later
+	// parsed, and the signature is verified before any JSON decoding happens.
+	mac := hmac.New(sha256.New, []byte(s.cfg.Bot.WebhookSecret))
+	buffered := &bytes.Buffer{}
+	if n := r.ContentLength; n > 0 && n < maxWebhookBytes {
+		buffered.Grow(int(n))
+	}
+	body := http.MaxBytesReader(w, r.Body, maxWebhookBytes)
+	if _, err := io.Copy(io.MultiWriter(buffered, mac), body); err != nil {
 		s.metrics.Rejected.Add(1)
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -172,13 +343,14 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unreadable body", http.StatusBadRequest)
 		return
 	}
-
-	if !validSignature(s.cfg.Bot.WebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
+	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(signature), []byte(want)) {
 		s.metrics.Rejected.Add(1)
-		s.log.Warn("rejected webhook: bad signature", "delivery", r.Header.Get("X-GitHub-Delivery"))
+		s.log.Warn("rejected webhook: bad signature", "delivery", delivery)
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
+	payload := buffered.Bytes()
 
 	event := r.Header.Get("X-GitHub-Event")
 	if event == "ping" {
@@ -187,12 +359,23 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.dispatch(event, body); err != nil {
+	// GitHub redelivers on timeouts and 5xx responses, so the same delivery can
+	// arrive more than once. Remember recent IDs and treat a repeat as done.
+	if delivery != "" && !s.deliveries.claim(delivery) {
+		s.log.Debug("ignoring duplicate webhook delivery", "event", event, "delivery", delivery)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "duplicate\n")
+		return
+	}
+
+	if err := s.dispatch(event, payload); err != nil {
 		s.metrics.Rejected.Add(1)
+		// A delivery we could not accept must stay eligible for redelivery.
+		s.deliveries.forget(delivery)
 		if errors.Is(err, ErrQueueFull) {
 			w.Header().Set("Retry-After", "30")
 			s.log.Warn("review queue unavailable; asking GitHub to redeliver",
-				"event", event, "delivery", r.Header.Get("X-GitHub-Delivery"))
+				"event", event, "delivery", delivery)
 			http.Error(w, "review queue unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -268,7 +451,8 @@ func (s *Server) dispatch(event string, body []byte) error {
 				PullRequest json.RawMessage `json:"pull_request"`
 			} `json:"issue"`
 			Comment struct {
-				Body string `json:"body"`
+				Body              string `json:"body"`
+				AuthorAssociation string `json:"author_association"`
 			} `json:"comment"`
 			Sender struct {
 				Login string `json:"login"`
@@ -299,21 +483,17 @@ func (s *Server) dispatch(event string, body []byte) error {
 			if args := strings.TrimSpace(m[2]); args != "" && (cmd == "learn" || cmd == "forget") {
 				cmd += " " + args
 			}
-			return s.handlers.OnCommand(context.Background(), repo, p.Issue.Number, cmd)
+			return s.handlers.OnCommand(context.Background(), repo, p.Issue.Number, cmd, CommandSender{
+				Login: p.Sender.Login,
+				// author_association lives on the comment object; the sender
+				// object only carries login/type/id.
+				AuthorAssociation: p.Comment.AuthorAssociation,
+				IsBot:             p.Sender.Type == "Bot",
+			})
 		}
 
 	default:
 		s.log.Debug("ignoring event", "event", event)
 	}
 	return nil
-}
-
-func validSignature(secret string, body []byte, header string) bool {
-	if secret == "" || header == "" {
-		return false
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
-	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(header), []byte(want))
 }

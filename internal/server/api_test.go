@@ -32,7 +32,9 @@ func dashboardServer(t *testing.T, token string) (*Server, *store.Store) {
 	}
 
 	cfg := &config.Config{
-		Bot:    config.Bot{Handle: "owlbot", Address: ":0"},
+		// A loopback bind is what lets the dashboard run without a token; tests
+		// that need an open dashboard must model that.
+		Bot:    config.Bot{Handle: "owlbot", Address: "127.0.0.1:0"},
 		GitHub: config.GitHub{IgnoreRepos: map[string]struct{}{}},
 		Dashboard: config.Dashboard{
 			Enabled: true,

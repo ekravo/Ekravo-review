@@ -1,0 +1,100 @@
+name: Bug report
+description: Something in Ekravo Review is not behaving as documented.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security issues here. Use
+        [private vulnerability reporting](https://github.com/ekravo/Ekravo-review/security/advisories/new)
+        instead — see [SECURITY.md](https://github.com/ekravo/Ekravo-review/blob/main/SECURITY.md).
+
+        Redact secrets, private repository names, API keys, and webhook secrets
+        from everything you paste below.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The actual behaviour, including any error message.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: The behaviour you expected, and where it is documented if applicable.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment-mode
+    attributes:
+      label: Deployment mode
+      options:
+        - Webhook (WEBHOOK_SECRET set)
+        - Polling (GITHUB_REPO set)
+        - Both
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: context-mode
+    attributes:
+      label: CONTEXT_MODE
+      options:
+        - "off"
+        - shadow
+        - "on"
+        - Not set (default)
+    validations:
+      required: true
+
+  - type: input
+    id: llm-base-url-host
+    attributes:
+      label: LLM_BASE_URL host
+      description: Host only (for example `ekravo.com`). Never paste the API key.
+      placeholder: ekravo.com
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The model from LLM_MODELS that produced the behaviour, if relevant.
+      placeholder: deepseek-api/deepseek-flash
+    validations:
+      required: false
+
+  - type: textarea
+    id: machine-block
+    attributes:
+      label: Machine block from the review body
+      description: Paste the hidden `<!-- ekravo-review:v1 ... -->` block. It does not render in the GitHub UI; view the raw comment.
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: version
+    attributes:
+      label: Version output
+      description: Paste the output of `ekravo-review -version` (or the container image tag).
+      render: shell
+      placeholder: ekravo-review 0.2.0 (commit abc1234, built 2026-01-01T00:00:00Z)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Log lines around the failure, with secrets redacted.
+      render: shell
+    validations:
+      required: false

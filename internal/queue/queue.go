@@ -1,10 +1,17 @@
 // Package queue provides a bounded worker pool that runs at most one job per
 // key at a time, so a burst of webhooks for one PR cannot review it twice.
+//
+// Scheduling is fair. Keys are served from a single FIFO of keys that holds at
+// most one entry per key, and a key whose job finished while another delivery
+// was already waiting is pushed to the back of that FIFO instead of being
+// rerun immediately. A hot key therefore cannot monopolise a worker and starve
+// the other keys.
 package queue
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 )
@@ -16,27 +23,36 @@ var ErrFull = errors.New("review queue is full")
 // ErrClosed means shutdown has started; no new work is accepted.
 var ErrClosed = errors.New("review queue is closed")
 
-// errBusy means the same key is already queued or running.
-var errBusy = errors.New("job already queued")
+// ErrBusy means the same key is already queued or running. Submit reports it
+// as a false return; SubmitUnique returns it so the caller can tell the user
+// their work was not accepted instead of losing it silently.
+var ErrBusy = errors.New("job already queued")
+
+// ErrShutdownIncomplete means the bounded graceful drain expired before every
+// worker exited. Jobs may still be running, so the caller must not release
+// resources those jobs depend on (the store, the context cache).
+var ErrShutdownIncomplete = errors.New("queue shutdown did not drain")
 
 // Job is a unit of work.
 type Job func(ctx context.Context)
 
-type item struct {
-	key string
-	job Job
-}
-
 // Pool is a fixed-size worker pool.
 type Pool struct {
 	log      *slog.Logger
-	ch       chan item
+	capacity int
 	workers  int
+
 	mu       sync.Mutex
-	inflight map[string]struct{}
-	pending  map[string]Job
+	cond     *sync.Cond
+	ready    []string            // FIFO of keys with a queued job; one entry per key
+	readySet map[string]struct{} // keys currently present in ready
+	pending  map[string]Job      // job waiting to run for a key (queued or joined mid-run)
+	inflight map[string]struct{} // keys queued or running
 	closed   bool
-	wg       sync.WaitGroup
+
+	shutdownOnce sync.Once
+	done         chan struct{} // closed once every worker exited
+	wg           sync.WaitGroup
 }
 
 // New creates a pool. Start must be called before Submit has any effect.
@@ -50,59 +66,98 @@ func New(workers, capacity int, log *slog.Logger) *Pool {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Pool{
+	p := &Pool{
 		log:      log,
-		ch:       make(chan item, capacity),
+		capacity: capacity,
 		workers:  workers,
-		inflight: map[string]struct{}{},
+		readySet: map[string]struct{}{},
 		pending:  map[string]Job{},
+		inflight: map[string]struct{}{},
+		done:     make(chan struct{}),
 	}
+	p.cond = sync.NewCond(&p.mu)
+	return p
 }
 
-// Start launches the workers. They stop when ctx is cancelled.
+// Start launches the workers. They stop once the pool is shut down and drained.
 func (p *Pool) Start(ctx context.Context) {
 	for i := 0; i < p.workers; i++ {
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
-			for it := range p.ch {
-				p.run(ctx, it)
+			for {
+				key, job, ok := p.next()
+				if !ok {
+					return
+				}
+				p.runOnce(ctx, key, job)
+				p.finish(key)
 			}
 		}()
 	}
 }
 
-func (p *Pool) run(ctx context.Context, it item) {
+// next blocks until a job is available. It reports false once the pool is
+// closed and the ready FIFO is empty, which is what lets Shutdown drain the
+// queued work instead of dropping it.
+func (p *Pool) next() (string, Job, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for {
-		p.runOnce(ctx, it)
-		p.mu.Lock()
-		job, ok := p.pending[it.key]
-		if !ok {
-			delete(p.inflight, it.key)
-			p.mu.Unlock()
-			return
+		if len(p.ready) > 0 {
+			key := p.ready[0]
+			p.ready[0] = ""
+			p.ready = p.ready[1:]
+			delete(p.readySet, key)
+			job := p.pending[key]
+			delete(p.pending, key)
+			return key, job, true
 		}
-		// A push arrived mid-run: rerun with the latest job in this worker,
-		// keeping the key inflight so further joins keep coalescing.
-		delete(p.pending, it.key)
-		p.mu.Unlock()
-		it.job = job
+		if p.closed {
+			return "", nil, false
+		}
+		p.cond.Wait()
 	}
 }
 
-func (p *Pool) runOnce(ctx context.Context, it item) {
-	defer func() {
-		if r := recover(); r != nil {
-			p.log.Error("job panicked", "key", it.key, "panic", r)
-		}
-	}()
-	it.job(ctx)
+// finish releases a key after its job ran. A delivery that arrived mid-run is
+// requeued at the back of the FIFO so a hot key yields to the other keys
+// instead of being rerun back-to-back by the same worker.
+func (p *Pool) finish(key string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, joined := p.pending[key]; joined {
+		p.pushLocked(key)
+		return
+	}
+	delete(p.inflight, key)
 }
 
-// Submit enqueues a job unless the key is already queued/running or the queue
-// is full. It never blocks.
-func (p *Pool) Submit(key string, job Job) bool {
-	return p.enqueue(key, job, false) == nil
+// pushLocked appends a key to the ready FIFO. The caller must hold p.mu.
+func (p *Pool) pushLocked(key string) {
+	if _, ok := p.readySet[key]; ok {
+		return
+	}
+	p.readySet[key] = struct{}{}
+	p.ready = append(p.ready, key)
+	p.cond.Signal()
+}
+
+func (p *Pool) runOnce(ctx context.Context, key string, job Job) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.log.Error("job panicked", "key", key, "panic", r)
+		}
+	}()
+	job(ctx)
+}
+
+// SubmitUnique enqueues a job and reports ErrBusy when the key is already
+// queued or running. Unlike SubmitOrJoin it never coalesces, so the caller can
+// reject a duplicate non-idempotent job (a bot command) with a visible reply
+// instead of silently dropping it. It never blocks.
+func (p *Pool) SubmitUnique(key string, job Job) error {
+	return p.enqueue(key, job, false)
 }
 
 // SubmitOrJoin enqueues a job and treats an already-queued key as accepted by
@@ -115,8 +170,6 @@ func (p *Pool) SubmitOrJoin(key string, job Job) error {
 }
 
 func (p *Pool) enqueue(key string, job Job, join bool) error {
-	// The mutex stays held across the channel send: Shutdown closes the
-	// channel under the same lock, so a send can never race the close.
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -124,21 +177,24 @@ func (p *Pool) enqueue(key string, job Job, join bool) error {
 	}
 	if _, busy := p.inflight[key]; busy {
 		if join {
-			p.pending[key] = job // coalesce to the latest delivery
+			// Coalesce to the latest delivery. When the key is already queued
+			// the existing FIFO entry is reused; when it is running, finish
+			// pushes it back to the tail once the run completes.
+			p.pending[key] = job
 			return nil
 		}
-		return errBusy
+		return ErrBusy
 	}
-	p.inflight[key] = struct{}{}
-
-	select {
-	case p.ch <- item{key: key, job: job}:
-		return nil
-	default:
-		delete(p.inflight, key)
+	// capacity bounds the queued (not yet started) jobs, matching the previous
+	// buffered-channel semantics: a running job does not consume a slot.
+	if len(p.ready) >= p.capacity {
 		p.log.Warn("queue full, rejecting job", "key", key)
 		return ErrFull
 	}
+	p.inflight[key] = struct{}{}
+	p.pending[key] = job
+	p.pushLocked(key)
+	return nil
 }
 
 // Inflight reports how many keys are queued or running.
@@ -148,24 +204,45 @@ func (p *Pool) Inflight() int {
 	return len(p.inflight)
 }
 
-// Shutdown stops accepting jobs and waits for workers to drain.
-func (p *Pool) Shutdown(ctx context.Context) {
-	p.mu.Lock()
-	if p.closed {
+// Shutdown stops accepting jobs and drains the queue. Pending jobs are never
+// dropped silently: workers keep running queued and joined jobs until the FIFO
+// is empty, and only then exit.
+//
+// We chose a bounded graceful drain over persisting jobs for the next start:
+// the pool has no storage dependency, the work is re-derivable (the HTTP layer
+// rejects deliveries with 503 before shutdown so GitHub redelivers), and a
+// bounded wait keeps shutdown latency predictable. If ctx expires first,
+// Shutdown returns ErrShutdownIncomplete and logs a warning with the number of
+// jobs still pending; those jobs keep running on their workers, so the caller
+// must keep their dependencies (store, caches) open.
+//
+// The drain itself is tracked once: a second Shutdown waits on the same
+// completion channel instead of returning immediately, so a caller that runs
+// after Run's deferred shutdown still learns whether the drain finished. Start
+// must be called before Shutdown so the worker WaitGroup is registered.
+func (p *Pool) Shutdown(ctx context.Context) error {
+	p.shutdownOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		p.cond.Broadcast()
 		p.mu.Unlock()
-		return
-	}
-	p.closed = true
-	close(p.ch)
-	p.mu.Unlock()
+		go func() {
+			p.wg.Wait()
+			close(p.done)
+		}()
+	})
 
-	done := make(chan struct{})
-	go func() {
-		p.wg.Wait()
-		close(done)
-	}()
 	select {
-	case <-done:
+	case <-p.done:
+		return nil
 	case <-ctx.Done():
 	}
+
+	p.mu.Lock()
+	remaining := len(p.pending)
+	running := len(p.inflight)
+	p.mu.Unlock()
+	p.log.Warn("queue shutdown timed out; jobs left running",
+		"pending", remaining, "inflight", running, "err", ctx.Err())
+	return fmt.Errorf("%w: %d jobs still inflight", ErrShutdownIncomplete, running)
 }

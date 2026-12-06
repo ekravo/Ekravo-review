@@ -55,6 +55,10 @@ func (b *Builder) Build(ctx context.Context, repo, sha string, files []FileInput
 			defer wg.Done()
 			for i := range jobs {
 				in := files[i]
+				if err := ctx.Err(); err != nil {
+					results[i] = parsed{err: err}
+					continue
+				}
 				entry := detectLang(in.Path)
 				hash := Hash(in.Source)
 				if b.Cache != nil {
@@ -63,7 +67,7 @@ func (b *Builder) Build(ctx context.Context, repo, sha string, files []FileInput
 						continue
 					}
 				}
-				fs, err := Parse(in.Path, in.Source, b.Opts.Languages)
+				fs, err := Parse(ctx, in.Path, in.Source, b.Opts.Languages)
 				if err != nil {
 					results[i] = parsed{err: err}
 					continue
@@ -115,9 +119,16 @@ func (b *Builder) Build(ctx context.Context, repo, sha string, files []FileInput
 
 		for j := range f.Symbols.Defs {
 			s := &f.Symbols.Defs[j]
-			if b.Opts.SimHash && s.StartByte >= 0 && s.EndByte > s.StartByte && s.EndByte <= len(in.Source) {
-				s.Body = string(in.Source[s.StartByte:s.EndByte])
-				s.SimHash = SimHash(s.Body)
+			// A warm cache restores the offsets, so duplicate detection stays
+			// enabled across builds; the bounds check still guards bad input.
+			// Only the length is retained: keeping every body would double the
+			// index footprint for a field used solely as a length check.
+			s.BodyLen = 0
+			if s.StartByte >= 0 && s.EndByte > s.StartByte && s.EndByte <= len(in.Source) {
+				s.BodyLen = s.EndByte - s.StartByte
+				if b.Opts.SimHash {
+					s.SimHash = simHashBytes(in.Source[s.StartByte:s.EndByte])
+				}
 			}
 			ix.bySymbol[s.Name] = append(ix.bySymbol[s.Name], SymRef{File: idx, Sym: s})
 			if s.Receiver != "" {
@@ -141,9 +152,90 @@ func (b *Builder) Build(ctx context.Context, repo, sha string, files []FileInput
 	}
 
 	ix.buildGraph()
+	ix.buildIndexes()
 	stats.IndexMS = time.Since(start).Milliseconds()
 	stats.Mode = ""
 	return ix, stats
+}
+
+// buildIndexes precomputes the lookup tables TestsFor and ImportedFiles use.
+// Both are on the retrieval hot path, so doing the lowercase/path work once per
+// index keeps a changed-file scan from allocating per symbol and per import.
+func (ix *Index) buildIndexes() {
+	ix.testFiles = make([]int, 0, 16)
+	ix.testHaystack = make([]string, 0, 16)
+	ix.importIndex = make(map[string][]int, len(ix.Files))
+	for i, f := range ix.Files {
+		if f == nil {
+			continue
+		}
+		// A directory or a file path can only resolve an import when its final
+		// segment matches the import's final segment, so those two segments are
+		// all ImportedFiles needs to narrow the candidates. This is populated
+		// before the symbol guard so a file indexed without symbols can still
+		// resolve an import.
+		if seg := lastSegment(path.Dir(f.Path)); seg != "" {
+			ix.importIndex[seg] = append(ix.importIndex[seg], i)
+		}
+		if base := strings.TrimSuffix(path.Base(f.Path), path.Ext(f.Path)); base != "" {
+			ix.importIndex[base] = append(ix.importIndex[base], i)
+		}
+		if f.Symbols == nil {
+			continue
+		}
+		if f.Test {
+			var b strings.Builder
+			b.WriteString(strings.ToLower(path.Base(f.Path)))
+			for _, d := range f.Symbols.Defs {
+				b.WriteByte(0)
+				b.WriteString(strings.ToLower(d.Name))
+			}
+			ix.testFiles = append(ix.testFiles, i)
+			ix.testHaystack = append(ix.testHaystack, b.String())
+		}
+	}
+}
+
+// RetainedBytes estimates the heap the index keeps alive. It backs the entry
+// cache's byte budget, so it is deliberately cheap: source text plus a
+// conservative per-item allowance for the symbol, reference, and import slices
+// and the maps that index them.
+func (ix *Index) RetainedBytes() int64 {
+	if ix == nil {
+		return 0
+	}
+	const (
+		symbolOverhead = 192 // Symbol struct, its strings, and its map entries
+		refOverhead    = 48  // Ref struct, its name, and its map entry
+		fileOverhead   = 128 // IndexFile and FileSymbols headers
+	)
+	var n int64
+	for _, f := range ix.Files {
+		if f == nil {
+			continue
+		}
+		n += int64(len(f.Path)) + int64(len(f.Source)) + fileOverhead
+		if f.Symbols == nil {
+			continue
+		}
+		for i := range f.Symbols.Defs {
+			s := &f.Symbols.Defs[i]
+			n += int64(len(s.Name)+len(s.Signature)) + symbolOverhead
+			for _, m := range s.Methods {
+				n += int64(len(m)) + 16
+			}
+		}
+		for i := range f.Symbols.Refs {
+			n += int64(len(f.Symbols.Refs[i].Name)) + refOverhead
+		}
+		for _, imp := range f.Symbols.Imports {
+			n += int64(len(imp)) + refOverhead
+		}
+		for i := range f.Symbols.NamedImports {
+			n += int64(len(f.Symbols.NamedImports[i].Source)) + symbolOverhead
+		}
+	}
+	return n
 }
 
 func (ix *Index) buildGraph() {
@@ -234,32 +326,93 @@ func (ix *Index) File(p string) *IndexFile {
 	return nil
 }
 
-// Definitions returns definitions for a name.
+// maxNameRefs bounds how many entries a single name lookup materializes. A
+// name like "err" or "get" can occur tens of thousands of times, and no caller
+// needs more than a handful of hits; callers that want to walk everything use
+// forEachDefinition/forEachReference, which never build a slice.
+const maxNameRefs = 64
+
+// Definitions returns up to maxNameRefs definitions for a name.
 func (ix *Index) Definitions(name string) []SymRef {
-	if ix == nil {
+	return ix.DefinitionsLimit(name, maxNameRefs)
+}
+
+// DefinitionsLimit returns up to limit definitions for a name. The result is
+// capped at maxNameRefs so a high-frequency name cannot allocate a full slice.
+func (ix *Index) DefinitionsLimit(name string, limit int) []SymRef {
+	limit = capNameRefs(limit)
+	if limit == 0 {
 		return nil
 	}
-	var out []SymRef
-	for _, r := range ix.bySymbol[name] {
-		if r.Sym != nil {
-			out = append(out, r)
-		}
-	}
+	out := make([]SymRef, 0, limit)
+	ix.forEachDefinition(name, func(r SymRef) bool {
+		out = append(out, r)
+		return len(out) < limit
+	})
 	return out
 }
 
-// References returns reference uses for a name.
+// References returns up to maxNameRefs reference uses for a name.
 func (ix *Index) References(name string) []SymRef {
-	if ix == nil {
+	return ix.ReferencesLimit(name, maxNameRefs)
+}
+
+// ReferencesLimit returns up to limit reference uses for a name, capped at
+// maxNameRefs.
+func (ix *Index) ReferencesLimit(name string, limit int) []SymRef {
+	limit = capNameRefs(limit)
+	if limit == 0 {
 		return nil
 	}
-	var out []SymRef
+	out := make([]SymRef, 0, limit)
+	ix.forEachReference(name, func(r SymRef) bool {
+		out = append(out, r)
+		return len(out) < limit
+	})
+	return out
+}
+
+// forEachDefinition visits definitions for name in index order until fn
+// returns false. It allocates nothing, so walking a high-frequency name costs
+// only the entries actually visited.
+func (ix *Index) forEachDefinition(name string, fn func(SymRef) bool) {
+	if ix == nil || fn == nil {
+		return
+	}
 	for _, r := range ix.bySymbol[name] {
-		if r.Ref != nil {
-			out = append(out, r)
+		if r.Sym == nil {
+			continue
+		}
+		if !fn(r) {
+			return
 		}
 	}
-	return out
+}
+
+// forEachReference visits reference uses for name in index order until fn
+// returns false.
+func (ix *Index) forEachReference(name string, fn func(SymRef) bool) {
+	if ix == nil || fn == nil {
+		return
+	}
+	for _, r := range ix.bySymbol[name] {
+		if r.Ref == nil {
+			continue
+		}
+		if !fn(r) {
+			return
+		}
+	}
+}
+
+func capNameRefs(limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	if limit > maxNameRefs {
+		return maxNameRefs
+	}
+	return limit
 }
 
 // TestsFor returns test files that mention the given path's base name or
@@ -269,29 +422,32 @@ func (ix *Index) TestsFor(p string) []int {
 		return nil
 	}
 	base := strings.TrimSuffix(path.Base(p), path.Ext(p))
-	stem := strings.TrimSuffix(base, "_test")
+	// The stem is lowered once: the previous version lowered it inside the
+	// inner loop, once per symbol definition of every test file.
+	stem := strings.ToLower(strings.TrimSuffix(base, "_test"))
+	if stem == "" {
+		return nil
+	}
 	var out []int
-	for i, f := range ix.Files {
-		if !f.Test || f.Path == p {
+	for k, i := range ix.testFiles {
+		f := ix.Files[i]
+		if f == nil || f.Path == p {
 			continue
 		}
-		tb := strings.ToLower(path.Base(f.Path))
-		if strings.Contains(tb, strings.ToLower(stem)) {
+		if strings.Contains(ix.testHaystack[k], stem) {
 			out = append(out, i)
-			continue
-		}
-		for _, d := range f.Symbols.Defs {
-			if strings.Contains(strings.ToLower(d.Name), strings.ToLower(stem)) {
-				out = append(out, i)
-				break
-			}
 		}
 	}
 	return out
 }
 
-// ImportedFiles resolves local import strings to indexed paths.
+// ImportedFiles resolves local import strings to indexed paths. Matching is
+// segment-aligned: an import resolves a directory whose path ends with the
+// import path, or a file whose path ends with it plus the file's extension.
 func (ix *Index) ImportedFiles(imports []string) []int {
+	if ix == nil || len(ix.importIndex) == 0 {
+		return nil
+	}
 	var out []int
 	seen := map[int]bool{}
 	for _, imp := range imports {
@@ -300,12 +456,20 @@ func (ix *Index) ImportedFiles(imports []string) []int {
 			continue
 		}
 		suffix := strings.TrimPrefix(strings.ReplaceAll(imp, ".", "/"), "/")
-		for i, f := range ix.Files {
-			if seen[i] {
+		seg := lastSegment(suffix)
+		if seg == "" {
+			continue
+		}
+		for _, i := range ix.importIndex[seg] {
+			if seen[i] || i >= len(ix.Files) {
 				continue
 			}
-			dir := path.Dir(f.Path)
-			if strings.HasSuffix(dir, suffix) || strings.HasSuffix(f.Path, suffix+path.Ext(f.Path)) {
+			f := ix.Files[i]
+			if f == nil {
+				continue
+			}
+			if strings.HasSuffix(path.Dir(f.Path), suffix) ||
+				strings.HasSuffix(f.Path, suffix+path.Ext(f.Path)) {
 				seen[i] = true
 				out = append(out, i)
 			}
@@ -316,6 +480,19 @@ func (ix *Index) ImportedFiles(imports []string) []int {
 		out = out[:12]
 	}
 	return out
+}
+
+// lastSegment returns the final "/"-separated element of p, or "" when p has
+// no usable element (".", "..", "/", or an empty string).
+func lastSegment(p string) string {
+	p = strings.TrimSuffix(p, "/")
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		p = p[i+1:]
+	}
+	if p == "" || p == "." || p == ".." {
+		return ""
+	}
+	return p
 }
 
 // EnclosingSymbol finds the smallest symbol containing a line.

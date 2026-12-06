@@ -1,0 +1,258 @@
+# HTTP API
+
+The binary serves one HTTP surface for webhooks, health checks, metrics, and the
+dashboard. All routes are registered on the same listener (`ADDR`).
+
+See also: [Configuration](CONFIGURATION.md), [Architecture](ARCHITECTURE.md),
+[Operations](OPERATIONS.md).
+
+## Authentication
+
+Two mechanisms, both compared in constant time:
+
+- **Bearer token** — `Authorization: Bearer <DASHBOARD_TOKEN>`. Used by scripts
+  and Prometheus scrapers. Accepted on every protected route.
+- **Session cookie** — obtain it from `POST /api/session` with `{"token": ...}`;
+  the browser then sends an opaque `ekravo_dash` HttpOnly cookie. The token is
+  never stored in the cookie. Sessions live in memory: a restart or `DELETE`
+  revokes them, and each session expires after 7 days.
+
+Protected routes return `401` with `{"error":"unauthorized"}` when neither
+credential is valid. Routes are also `404` when the dashboard is disabled
+(`DASHBOARD_ENABLED=false`, or no token on a non-loopback bind).
+
+Behind the cookie check sits a second CSRF layer: a state-changing dashboard
+request (`POST`, `PUT`, `PATCH`, `DELETE`) whose `Origin` — or `Referer` when
+`Origin` is absent — names a host other than the request's own `Host` is refused
+with `403 {"error":"cross-origin request refused"}`. An unparseable value or
+`null` (sandboxed iframe, `file://`) also fails closed. Requests that carry
+neither header, such as `curl` and scripts, pass, because a browser CSRF attack
+cannot omit them.
+
+## Public routes
+
+These need no login.
+
+### `POST /webhook`
+
+GitHub's event target. Requires `X-Hub-Signature-256` (HMAC-SHA256 of the body
+with `WEBHOOK_SECRET`) and reads `X-GitHub-Delivery` for deduplication and
+`X-GitHub-Event` for dispatch.
+
+| Status | Meaning |
+|---|---|
+| `202 Accepted` | Delivery accepted into the queue. |
+| `200 OK` | `ping` event (`pong`) or a duplicate delivery already handled. |
+| `400 Bad Request` | Unreadable body or an unparseable payload. |
+| `401 Unauthorized` | Missing or invalid signature (also when `WEBHOOK_SECRET` is unset). |
+| `405 Method Not Allowed` | Not a POST. |
+| `413 Request Entity Too Large` | Body over 5 MiB. |
+| `503 Service Unavailable` | Worker queue full. Sends `Retry-After: 30` so GitHub redelivers. |
+
+### `GET /healthz`
+
+Liveness only. Always `200` with `ok`.
+
+### `GET /readyz`
+
+Readiness. Runs a 2-second database ping. Returns `200` with `ok`, or `503` with
+`dependency unavailable` when SQLite is unreachable.
+
+### `GET /metrics`
+
+Prometheus text exposition (`ekravo_review_*` counters). Part of the admin
+surface: it returns `404` when the dashboard is disabled (no token on a
+non-loopback bind, or `DASHBOARD_ENABLED=false`). When `DASHBOARD_TOKEN` is set
+it requires the bearer token and otherwise returns `401` with
+`WWW-Authenticate: Bearer realm="metrics"`. When the token is empty the counters
+are unauthenticated, but only a loopback bind reaches them.
+
+### `GET|HEAD /api/health`
+
+Public health JSON. Returns `503` when the database ping fails.
+
+```json
+{ "ok": true, "db": true, "version": "0.2.0" }
+```
+
+Any method other than GET/HEAD returns `405`.
+
+### `POST|DELETE /api/session`
+
+Login and logout. `404` when the dashboard is disabled.
+
+`POST` body `{"token":"<DASHBOARD_TOKEN>"}` sets the session cookie and returns
+`200 {"ok":true}`. Bad JSON is `400`; a wrong token is `401 {"error":"invalid token"}`;
+a full session table is `503 {"error":"session unavailable"}`.
+
+Failed logins are throttled: more than 10 failed `POST` attempts from one client
+IP inside a minute returns `429 {"error":"too many attempts"}` with
+`Retry-After: 60`. The counter is keyed on the connection's remote address only —
+`X-Forwarded-For` and similar headers are ignored, so a reverse proxy in front of
+the dashboard collapses every client onto one key. A successful login resets it.
+
+`DELETE` revokes the current session and clears the cookie, returning
+`200 {"ok":true}`. Other methods return `405` with `Allow: POST, DELETE`.
+
+## Dashboard routes
+
+All of these require a valid credential and return `404` when the dashboard is
+disabled. They also set `Cache-Control: no-store`.
+
+### `GET /api/overview`
+
+Daily activity summary. Optional `?days=1..90` (default `14`).
+
+```json
+{
+  "totals":  { "reviews": 0, "approve": 0, "changes": 0, "suggestions": 0,
+               "findings": 0, "repos": 0, "merged": 0, "files": 0 },
+  "series":  [ { "date": "2026-01-02", "reviews": 3, "findings": 5 } ],
+  "recent":  [ /* review objects, see below */ ],
+  "runtime": { /* runtime object, see /api/runtime */ }
+}
+```
+
+### `GET /api/reviews`
+
+Paginated review list. Query parameters:
+
+- `limit` — 1-100 (default 25).
+- `offset` — rows to skip (default 0).
+- `q` — search text, truncated to 200 characters.
+- `sort` — `newest` (default) or `repo`.
+- `verdict` — filter by verdict.
+
+```json
+{
+  "reviews": [ { "id": 1, "repo": "owner/repo", "pr": 42, "title": "...",
+                 "verdict": "approve", "severity": "high", "state": "merged",
+                 "findings": 2, "created_at": "2026-01-02T03:04:05Z" } ],
+  "total": 1,
+  "counts": { "approve": 1 },
+  "state_counts": { "merged": 1 },
+  "limit": 25,
+  "offset": 0
+}
+```
+
+Each list item is a review object plus `severity`, the worst finding severity,
+precomputed on write.
+
+### `GET /api/reviews/{id}`
+
+One review and its findings. `400` for a non-positive id, `404` when not found.
+
+```json
+{ "review": { /* review object */ }, "findings": [ /* finding objects */ ] }
+```
+
+### `GET /api/repos`
+
+Repository statistics, the watch list, and every repository the App can reach.
+
+```json
+{
+  "repos": [ { "repo": "owner/repo", "reviews": 12, "findings": 30,
+               "last_verdict": "approve", "last_review_at": "2026-01-02T03:04:05Z" } ],
+  "watch": { "all": true, "repos": [] },
+  "available": ["owner/repo", "owner/other"]
+}
+```
+
+### `GET /api/runtime`
+
+The effective runtime configuration (no secrets).
+
+```json
+{
+  "mode": "webhook",
+  "provider": "Ekravo",
+  "provider_url": "https://ekravo.com",
+  "models": ["deepseek-api/deepseek-flash"],
+  "handle": "ekravo-review",
+  "repo_url": "https://github.com/ekravo/Ekravo-review",
+  "auto_approve": false,
+  "auto_merge": false,
+  "auto_merge_method": "merge",
+  "web_research": true,
+  "web_research_max_queries": 3,
+  "workers": 4,
+  "max_files": 100,
+  "chunk_chars": 120000,
+  "context_mode": "off",
+  "context_fetch": "auto",
+  "context_max_chars": 10000,
+  "context_max_total_chars": 30000,
+  "dashboard_auth": false
+}
+```
+
+### `GET|PUT /api/watch`
+
+Read or replace the repository watch list.
+
+`GET` returns `{"all": true, "repos": []}`.
+
+`PUT` takes `{"all": <bool>, "repos": ["owner/repo"]}`; `all` is required and
+`repos` is capped at 200 entries. Returns the saved watch list. `400` on bad
+JSON, missing `all`, too many repos, or an invalid `owner/repo` name; `405` with
+`Allow: GET, PUT` on other methods.
+
+### `GET|POST|PATCH|DELETE /api/learnings`
+
+Repository-scoped rules injected into review prompts.
+
+- `GET /api/learnings?repo=owner/repo` — `repo` required. Returns
+  `{"learnings": [ { "id": 1, "repo": "...", "path_glob": "", "text": "...",
+  "source": "dashboard", "enabled": true, "hits": 0, "created_at": "..." } ] }`.
+- `POST /api/learnings` with `{"repo","text","path_glob"}` — `201 {"id": 7}`.
+  `repo` and `text` required.
+- `PATCH /api/learnings` with `{"repo","id","text","path_glob","enabled"}` —
+  `200 {"ok":true}`; `404` if the rule does not exist.
+- `DELETE /api/learnings?repo=owner/repo&id=7` — `200 {"ok":true}`; `404` if not
+  found.
+
+`400` is returned for missing `repo`/`id` or an invalid `enabled` value; `405`
+with `Allow: GET, POST, PATCH, DELETE` otherwise.
+
+## Shared object shapes
+
+**Review** (`review` in `/api/reviews/{id}`, items in `/api/reviews`):
+
+```
+id, repo, pr, title, url, head_sha, review_id, verdict, findings,
+model, duration_ms, prompt_tokens, completion_tokens, context_files,
+context_chars, context_ms, files, additions, deletions, merged, state,
+created_at
+```
+
+The findings JSON blob is not returned on the review object; use
+`/api/reviews/{id}` for the parsed findings. List items add `severity`.
+
+**Finding** (`findings` in `/api/reviews/{id}`):
+
+```
+file, line, severity (critical|high|medium|low), category, confidence,
+title, detail, fix, evidence?, evidence_note?, carried?
+```
+
+Category is one of `bug`, `security`, `performance`, `quality`, `test`, `docs`.
+`evidence` is present only when the finding was checked against web sources.
+The machine-readable block embedded in the posted review body carries a stable
+finding `id` and `blocking` flag; see [AGENT_LOOP.md](AGENT_LOOP.md).
+
+## Errors
+
+| Status | When |
+|---|---|
+| `400 Bad Request` | Malformed JSON, missing required field, invalid review id or repository name. |
+| `401 Unauthorized` | Protected route without a valid bearer token or session, or a webhook with a bad signature. |
+| `403 Forbidden` | State-changing dashboard request whose `Origin`/`Referer` host differs from the request host, or is `null`/unparseable: `{"error":"cross-origin request refused"}`. |
+| `404 Not Found` | Dashboard disabled, unknown review, or unknown learning id. |
+| `405 Method Not Allowed` | Unsupported method; an `Allow` header is sent where relevant. |
+| `429 Too Many Requests` | More than 10 failed `POST /api/session` attempts from one client IP within a minute: `{"error":"too many attempts"}` with `Retry-After: 60`. |
+| `503 Service Unavailable` | Database unavailable (`/api/health`, `/readyz`), dashboard routes with no usable store (`{"error":"store unavailable"}`), session table full, or the webhook queue is full. The webhook sends `Retry-After: 30`. |
+
+Webhook `401` and `503` are the only cases GitHub itself reacts to: a `503`
+triggers redelivery.

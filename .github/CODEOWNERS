@@ -1,0 +1,7 @@
+# Default owners for everything in the repo.
+* @EOSKILLZ
+
+# Security policy and the paths most likely to affect it.
+/SECURITY.md @EOSKILLZ
+/.github/workflows/ @EOSKILLZ
+/internal/config/ @EOSKILLZ

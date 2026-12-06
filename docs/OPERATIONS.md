@@ -44,15 +44,56 @@ for a public HTTPS hostname.
 - `DB_PATH` is on a persistent volume, not inside the container layer.
 - The reverse proxy forwards `X-Forwarded-Proto: https`.
 
+### `DASHBOARD_TOKEN` and the loopback rule
+
+The dashboard and `/metrics` fail closed on the **listen** address. With
+`DASHBOARD_TOKEN` empty and `ADDR` not loopback (`:8090`, `0.0.0.0:8090`,
+`[::]:8090`), startup logs an error and the dashboard and `/metrics` are
+disabled, so a public bind is never served unauthenticated.
+
+Binding `ADDR=127.0.0.1:8090` with an empty token keeps the dashboard enabled
+for local use, and the process cannot tell whether something in front of it
+makes that loopback port reachable from the internet. If you front the bot with
+a reverse proxy or tunnel (`proxy_pass http://127.0.0.1:8090`,
+`tailscale funnel`), an empty `DASHBOARD_TOKEN` publishes an unauthenticated
+admin surface that can read every review and rewrite the watch list. The
+loopback bind is not an authentication boundary: set `DASHBOARD_TOKEN`
+whenever a proxy, sidecar, or tunnel can reach the port, or leave
+`DASHBOARD_ENABLED=false`.
+
+## Ports and the data volume
+
+`ADDR` is the only listen-address setting the binary reads (default `:8090`).
+With Docker Compose the container always listens on `8090`; `HOST_PORT` sets the
+published host port only:
+
+    HOST_PORT=9090 docker compose up -d
+
+The image runs as UID/GID `10001` and stores state in the `ekravo-data` named
+volume, which Docker creates with that ownership, so the non-root process can
+write without a host `chown`. If you replace the volume with a `./data:/data`
+bind mount, the host directory must be owned by the container user:
+`sudo chown -R 10001:10001 ./data`.
+
 ## Backups
 
-Review history and learnings live in one SQLite file (WAL mode). Prefer an
-online backup:
+Review history and learnings live in one SQLite file (WAL mode). The runtime
+image has no `sqlite3` binary, so back up from the host. With the default
+compose file the database is inside the `ekravo-data` volume; copy it out and
+back it up there:
+
+    docker compose stop ekravo-review
+    docker compose cp ekravo-review:/data/ekravo-review.db ./ekravo-review.db
+    sqlite3 ./ekravo-review.db ".backup 'backup.db'"
+    docker compose start ekravo-review
+
+For a bind-mounted `./data` directory, back up the host path directly:
 
     sqlite3 data/ekravo-review.db ".backup 'backup.db'"
 
-Or stop the container and copy the whole `data/` directory. Restore by putting
-the file back while the app is stopped, then start it. Test a restore before you
+Copying the file while the app runs is only safe if you also copy the `-wal`
+and `-shm` sidecars; stopping the container avoids that. Restore by putting the
+file back while the app is stopped, then start it. Test a restore before you
 need one.
 
 ## Upgrades
@@ -71,7 +112,9 @@ not a horizontally scaled service.
 - `/healthz` — liveness, no dependencies.
 - `/readyz` — returns 503 if SQLite is unavailable.
 - `/api/health` — JSON with the build version.
-- `/metrics` — Prometheus counters. When `DASHBOARD_TOKEN` is set it requires
+- `/metrics` — Prometheus counters. Served only while the dashboard is enabled:
+  it returns 404 when the dashboard is off (no token on a public bind, or
+  `DASHBOARD_ENABLED=false`). When `DASHBOARD_TOKEN` is set it also requires
   `Authorization: Bearer <token>`, so configure the scraper accordingly.
 
 ## Dashboard
@@ -82,6 +125,10 @@ server-side, so pagination keeps the order you selected. Pull request state is
 recorded from `pull_request` webhooks; after an upgrade, older reviews are
 reconciled against GitHub on startup.
 
+The dashboard makes no third-party request at runtime: it ships its own CSS,
+JS, and iconography, and uses the system font stack. Its Content-Security-Policy
+allows no external origin.
+
 ## Failure behaviour
 
 - A full worker queue returns HTTP `503` with `Retry-After`, so GitHub
@@ -90,8 +137,11 @@ reconciled against GitHub on startup.
   pull request rather than staying silent.
 - GitHub `429`, `5xx`, and secondary rate limits are retried with backoff.
   LLM calls fall back through `LLM_MODELS`.
-- Duplicate deliveries are deduplicated by repository, pull request, and head
-  SHA, and the same PR is never processed twice concurrently.
+- Duplicate webhook deliveries are deduplicated by GitHub's
+  `X-GitHub-Delivery` ID (TTL-bounded). Separately, the work queue coalesces
+  jobs per repository and pull request, so the same PR is never reviewed twice
+  concurrently and a push during a review runs one more review with the latest
+  head.
 - Comments authored by bots are ignored for `@handle` commands, which prevents
   loops.
 
@@ -105,11 +155,36 @@ never sent. Review history, learnings, and the watch list are stored in
 `DB_PATH`. The GitHub App private key and webhook secret are only read from the
 environment/mounted files and are never written to the database or logs.
 
+## Troubleshooting
+
+- **Dashboard returns 404.** `DASHBOARD_TOKEN` is empty while `ADDR` is not
+  loopback, or `DASHBOARD_ENABLED=false`. Set `DASHBOARD_TOKEN`, or bind
+  `ADDR=127.0.0.1:8090` for local use. Check the startup log for the error line.
+- **Webhook returns 401.** `WEBHOOK_SECRET` is unset or does not match the
+  secret configured on the GitHub App. Regenerate both with `openssl rand -hex 32`
+  and update the App.
+- **Webhook returns 503.** The worker queue is full; GitHub is told to retry with
+  `Retry-After: 30`. Raise `WORKERS`/`QUEUE_SIZE`, or reduce review volume.
+- **Nothing is reviewed.** The repository is not on the watch list. Open the
+  Repositories page, or leave *Watch all repositories* on. In polling mode also
+  confirm `GITHUB_REPO` and that `POLL_INTERVAL` has elapsed.
+- **`@handle` commands are ignored.** The sender lacks write access and is not in
+  `BOT_TRUSTED_LOGINS`; the bot replies with the reason. Bot-authored comments
+  are ignored by design.
+- **`/metrics` returns 401.** `DASHBOARD_TOKEN` is set; send
+  `Authorization: Bearer <token>` from the scraper.
+- **`-check` fails.** It prints every problem at once; see the validation list in
+  [CONFIGURATION.md](CONFIGURATION.md#validation).
+
 ## Releases
 
 Tags build the binary and publish a container image to
 `ghcr.io/ekravo/ekravo-review`. The image is built from the same Dockerfile, so
-`docker compose up -d --build` and the published image behave identically. New
-GHCR packages are private by default; if anonymous pulls are required, set the
-package visibility to public in its settings, or authenticate with a token that
-has `read:packages`.
+`docker compose up -d --build` and the published image behave identically. Each
+`v*` tag also attaches `ekravo-review_<version>_{linux,darwin}_{amd64,arm64}.tar.gz`
+and `SHA256SUMS` to the GitHub Release; verify a download with
+`sha256sum -c SHA256SUMS`.
+
+New GHCR packages are private by default; if anonymous pulls are required, set
+the package visibility to public in its settings, or authenticate with a token
+that has `read:packages`.

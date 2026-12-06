@@ -9,35 +9,92 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in sync with go.mod, Dockerfile, and README.md.
+  GO_VERSION: "1.26.11"
+  PKG: github.com/ekravo/Ekravo-review/v2
+
 jobs:
-  image:
+  # Gate: nothing is published for a tag whose tests do not pass. CI may not
+  # have run on the tagged commit (tags can be pushed straight from a branch).
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned to full commit SHAs; the trailing comment records the
+      # mutable major tag the SHA corresponds to. Dependabot bumps both.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Format
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed for:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 -timeout 300s ./...
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      # Provenance attestation for the pushed image.
+      id-token: write
+      attestations: write
+    steps:
+      # A release image must come from a tag. workflow_dispatch on a branch is
+      # allowed for smoke tests, but it can never publish :latest.
+      - name: Require a tag ref
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "::error::refusing to publish a release image from ${GITHUB_REF}; push a v* tag instead"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Build date
         run: echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/metadata-action@v6
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         id: meta
         with:
           images: ghcr.io/ekravo/ekravo-review
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=latest
+            # latest only from a tag ref, so a manual run cannot move it.
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           push: true
+          provenance: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -45,3 +102,92 @@ jobs:
             COMMIT=${{ github.sha }}
             BUILD_DATE=${{ env.BUILD_DATE }}
 
+  # The project ships "one Go binary"; this job is what makes that true.
+  # Same -ldflags as the Makefile, so a downloaded binary reports the same
+  # version/commit/date as a local `make build`.
+  binaries:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -eu
+          commit="$(git rev-parse --short HEAD)"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-s -w \
+            -X ${PKG}/internal/version.Version=${VERSION} \
+            -X ${PKG}/internal/version.Commit=${commit} \
+            -X ${PKG}/internal/version.Date=${build_date}"
+          # VERSION may be a branch name on workflow_dispatch; never let it
+          # inject a path separator into the artifact name.
+          safe_version="$(printf '%s' "${VERSION}" | tr '/ ' '--')"
+          name="ekravo-review_${safe_version}_${GOOS}_${GOARCH}"
+          mkdir -p "dist/${name}"
+          CGO_ENABLED=0 go build -trimpath -ldflags "${ldflags}" \
+            -o "dist/${name}/ekravo-review" ./cmd/ekravo-review
+          tar -C "dist/${name}" -czf "dist/${name}.tar.gz" ekravo-review
+          rm -rf "dist/${name}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: binaries
+    # workflow_dispatch on a branch builds the artifacts but never creates a
+    # GitHub Release, which requires a tag.
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -eu
+          cd dist
+          sha256sum ./*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -96,7 +96,7 @@ func StatusOf(v Verdict, truncated bool, failed int) MachineStatus {
 
 // MachineBlock renders the hidden JSON comment for a summary. It is placed
 // at the very top of the body so a byte-budget truncation can never cut it.
-func MachineBlock(in SummaryInput, inlinePosted int, resolved []string) string {
+func MachineBlock(in SummaryInput) string {
 	status := StatusOf(in.Verdict, in.Truncated, in.Failed)
 	m := MachineReview{
 		Schema:   MachineBlockVersion,
@@ -115,10 +115,10 @@ func MachineBlock(in SummaryInput, inlinePosted int, resolved []string) string {
 			Incremental:    in.Incremental,
 			SinceSHA:       in.SinceSHA,
 			Dropped:        in.Dropped,
-			InlinePosted:   inlinePosted,
+			InlinePosted:   in.InlinePosted,
 		},
 		Findings:    make([]MachineFinding, 0, len(in.Findings)),
-		ResolvedIDs: resolved,
+		ResolvedIDs: in.ResolvedIDs,
 	}
 	for _, f := range in.Findings {
 		m.Findings = append(m.Findings, MachineFinding{
@@ -129,9 +129,9 @@ func MachineBlock(in SummaryInput, inlinePosted int, resolved []string) string {
 			Category:   f.Category,
 			Blocking:   Blocking(f, in.Verdict.BlockOn),
 			Confidence: f.Confidence,
-			Title:      f.Title,
-			Detail:     f.Detail,
-			Fix:        f.Fix,
+			Title:      neutralizeTerminator(f.Title),
+			Detail:     neutralizeTerminator(f.Detail),
+			Fix:        neutralizeTerminator(f.Fix),
 			Carried:    f.Carried,
 		})
 	}
@@ -141,15 +141,13 @@ func MachineBlock(in SummaryInput, inlinePosted int, resolved []string) string {
 		// minimal error block rather than emitting broken JSON.
 		return machineMarker + "\n{\"schema\":1,\"status\":\"error\"}\n-->\n"
 	}
-	// A finding could contain the comment terminator inside model text;
-	// neutralize it so the marker always closes exactly once.
-	data = []byte(strings.ReplaceAll(string(data), "-->", "-- >"))
 	return machineMarker + "\n" + string(data) + "\n-->\n"
 }
 
 // FailureBlock renders the machine contract for a failed review, so an agent
 // can distinguish "review errored, retry" from a verdict without prose.
 func FailureBlock(pr int, repo, reason string) string {
+	reason = neutralizeTerminator(reason)
 	data, _ := json.Marshal(struct {
 		Schema int           `json:"schema"`
 		PR     int           `json:"pr"`
@@ -158,4 +156,10 @@ func FailureBlock(pr int, repo, reason string) string {
 		Error  string        `json:"error"`
 	}{MachineBlockVersion, pr, repo, StatusError, reason})
 	return fmt.Sprintf("%s\n%s\n-->\n", machineMarker, data)
+}
+
+// neutralizeTerminator keeps a model-written "-->" from closing the hidden
+// machine comment early. It must run before json.Marshal, which escapes '>'.
+func neutralizeTerminator(s string) string {
+	return strings.ReplaceAll(s, "-->", "-- >")
 }

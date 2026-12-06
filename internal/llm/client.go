@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ekravo/Ekravo-review/v2/internal/config"
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 const (
@@ -55,11 +57,23 @@ type APIError struct {
 	Status int
 	Body   string
 	Model  string
+	// Err carries a sentinel cause, for example ErrResponseTooLarge, so
+	// callers can classify the failure with errors.Is instead of matching the
+	// message text.
+	Err error
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("model %s returned HTTP %d: %s", e.Model, e.Status, truncate(e.Body, 300))
+	return fmt.Sprintf("model %s returned HTTP %d: %s", e.Model, e.Status, textutil.Truncate(e.Body, 300))
 }
+
+// Unwrap exposes the sentinel cause to errors.Is and errors.As.
+func (e *APIError) Unwrap() error { return e.Err }
+
+// ErrResponseTooLarge is returned when a provider response body exceeds
+// maxResponseBytes. It is distinct from a decode failure so an oversized body is
+// never reported as malformed JSON.
+var ErrResponseTooLarge = errors.New("llm: response exceeds size limit")
 
 // Client is safe for concurrent use.
 type Client struct {
@@ -71,19 +85,30 @@ type Client struct {
 	temperature     float64
 	reasoningEffort string
 
+	// invalid is set when the configured base URL fails validation. When
+	// true the client refuses every request so the API key is never sent to
+	// a host that has not been explicitly approved.
+	invalid       bool
+	invalidReason error
+
 	mu   sync.Mutex
 	down map[string]time.Time
 
 	now func() time.Time
 }
 
-// New builds a client from configuration.
+// New builds a client from configuration. The base URL is validated up front
+// so the API key can never be sent to a remote host that does not speak HTTPS
+// or that is not an approved provider; a failed validation marks the client as
+// inert and every subsequent call returns the validation error. The built-in
+// provider list covers the common endpoints; anything else must be named in
+// LLM_ALLOWED_HOSTS (or config.LLM.AllowedHosts).
 func New(cfg config.LLM) *Client {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 180 * time.Second
 	}
-	return &Client{
+	c := &Client{
 		baseURL:         strings.TrimRight(cfg.BaseURL, "/"),
 		apiKey:          cfg.APIKey,
 		models:          append([]string(nil), cfg.Models...),
@@ -94,6 +119,49 @@ func New(cfg config.LLM) *Client {
 		down:            map[string]time.Time{},
 		now:             time.Now,
 	}
+	if err := config.ValidateEndpointURL(c.baseURL, config.EffectiveAllowedHosts(cfg.AllowedHosts)); err != nil {
+		c.invalid = true
+		c.invalidReason = fmt.Errorf("llm %w", err)
+		// Log loudly at construction time: a rejected endpoint makes every
+		// review fail, and an operator who only sees "all models failed" has
+		// no way to tell that config, not the provider, is at fault.
+		slog.Warn("llm base URL rejected; no request will be sent",
+			"base_url", c.baseURL, "err", err,
+			"hint", "use https with a known provider, loopback, or add the host to LLM_ALLOWED_HOSTS")
+	}
+	return c
+}
+
+// validateBaseURL applies the shared endpoint rules with no operator
+// allowlist. New layers config.LLM.AllowedHosts (or LLM_ALLOWED_HOSTS) on top.
+func validateBaseURL(rawURL string) error {
+	return config.ValidateEndpointURL(rawURL, nil)
+}
+
+// BaseURLValidationError reports why the configured base URL was rejected, or
+// nil when the client is usable. Callers use it to log the reason at startup.
+func (c *Client) BaseURLValidationError() error {
+	if c == nil {
+		return nil
+	}
+	return c.invalidErr()
+}
+
+// ErrInvalidBaseURL is returned by every method on a client whose base URL
+// failed validation. It wraps the original validation error.
+var ErrInvalidBaseURL = errors.New("llm base URL is not approved")
+
+func (c *Client) invalidErr() error {
+	if c == nil {
+		return fmt.Errorf("%w: client is nil", ErrInvalidBaseURL)
+	}
+	if !c.invalid {
+		return nil
+	}
+	if c.invalidReason != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidBaseURL, c.invalidReason)
+	}
+	return ErrInvalidBaseURL
 }
 
 // Models returns the configured chain in priority order.
@@ -135,6 +203,9 @@ type chatResponse struct {
 
 // Chat returns the first successful completion from the model chain.
 func (c *Client) Chat(ctx context.Context, system, user string, opt Options) (*Result, error) {
+	if err := c.invalidErr(); err != nil {
+		return nil, err
+	}
 	var failures []string
 	for _, model := range c.available() {
 		res, err := c.chatModel(ctx, model, system, user, opt, opt.JSON)
@@ -160,6 +231,9 @@ type JSONResult struct {
 // JSON asks for a JSON object and validates it before returning. A model that
 // returns prose is penalised so the next call goes straight to the fallback.
 func (c *Client) JSON(ctx context.Context, system, user string, opt Options) (*JSONResult, error) {
+	if err := c.invalidErr(); err != nil {
+		return nil, err
+	}
 	opt.JSON = true
 	var failures []string
 	for _, model := range c.available() {
@@ -172,14 +246,16 @@ func (c *Client) JSON(ctx context.Context, system, user string, opt Options) (*J
 			continue
 		}
 		// A reasoning model can burn the whole budget before closing the JSON
-		// object. Retry once with double the budget before moving on.
+		// object. max_tokens is an upper bound, not a verbosity control, so the
+		// retry raises it: a larger budget is the only change that can let the
+		// model finish the object it started.
 		if res.FinishReason == "length" {
 			retryOpt := opt
 			budget := retryOpt.MaxTokens
 			if budget <= 0 {
 				budget = c.maxTokens
 			}
-			retryOpt.MaxTokens = min(budget*2, 8192)
+			retryOpt.MaxTokens = largerBudget(budget)
 			if res2, err2 := c.chatModel(ctx, model, system, user, retryOpt, true); err2 == nil && res2.FinishReason != "length" {
 				res = res2
 			} else {
@@ -196,6 +272,26 @@ func (c *Client) JSON(ctx context.Context, system, user string, opt Options) (*J
 		failures = append(failures, fmt.Sprintf("%s: %v", model, err))
 	}
 	return nil, fmt.Errorf("no model produced valid JSON: %s", strings.Join(failures, "; "))
+}
+
+// largerBudget doubles the output budget for the truncation retry, capped so a
+// single call cannot run away. Truncation means the model ran out of room, so
+// the retry needs more of it: halving the budget (the previous behaviour) made
+// a second "length" stop more likely and the retry a wasted call. The floor
+// keeps an extremely tight budget from being doubled into nothing.
+func largerBudget(budget int) int {
+	const cap = 16384
+	if budget <= 0 {
+		return 512
+	}
+	doubled := budget * 2
+	if doubled > cap {
+		doubled = cap
+	}
+	if doubled < 256 {
+		return 256
+	}
+	return doubled
 }
 
 func (c *Client) chatModel(ctx context.Context, model, system, user string, opt Options, wantJSON bool) (*Result, error) {
@@ -271,6 +367,9 @@ func (c *Client) chatModel(ctx context.Context, model, system, user string, opt 
 }
 
 func (c *Client) post(ctx context.Context, body chatRequest) (*Result, *APIError) {
+	if err := c.invalidErr(); err != nil {
+		return nil, &APIError{Status: 0, Body: err.Error(), Model: body.Model}
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, &APIError{Status: 0, Body: err.Error(), Model: body.Model}
@@ -281,7 +380,9 @@ func (c *Client) post(ctx context.Context, body chatRequest) (*Result, *APIError
 		return nil, &APIError{Status: 0, Body: err.Error(), Model: body.Model}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := c.http.Do(req)
@@ -290,9 +391,19 @@ func (c *Client) post(ctx context.Context, body chatRequest) (*Result, *APIError
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	// Read one byte past the cap so an oversized body is rejected instead of
+	// being handed to the decoder as truncated JSON.
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, &APIError{Status: resp.StatusCode, Body: err.Error(), Model: body.Model}
+	}
+	if len(raw) > maxResponseBytes {
+		return nil, &APIError{
+			Status: resp.StatusCode,
+			Body:   fmt.Sprintf("response exceeds %d byte limit", maxResponseBytes),
+			Model:  body.Model,
+			Err:    ErrResponseTooLarge,
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -319,11 +430,16 @@ func (c *Client) post(ctx context.Context, body chatRequest) (*Result, *APIError
 
 // Ping checks that the endpoint is reachable and the key is accepted.
 func (c *Client) Ping(ctx context.Context) error {
+	if err := c.invalidErr(); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models", nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := c.http.Do(req)
@@ -377,7 +493,11 @@ func fatal(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	return apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden
+	// 401 (bad/missing key) means every model on this client is using the
+	// same credential, so there is no point trying the next one. 403 is
+	// usually a per-model policy decision (rate limit, region, content
+	// filter) and should fall through to the fallback chain.
+	return apiErr.Status == http.StatusUnauthorized
 }
 
 func retryAfter(body string, def time.Duration) time.Duration {
@@ -409,7 +529,11 @@ func sleep(ctx context.Context, d time.Duration) error {
 }
 
 // ExtractJSON pulls the first valid JSON object or array out of model output,
-// tolerating code fences and leading or trailing prose.
+// tolerating code fences and leading or trailing prose. When the first
+// brace-balanced candidate is not valid JSON (the model emitted something
+// that looked object-shaped but is not parseable, such as `{not json}`)
+// the scanner keeps looking for the next well-formed value instead of
+// giving up.
 func ExtractJSON(s string) ([]byte, error) {
 	s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
 	if s == "" {
@@ -427,16 +551,40 @@ func ExtractJSON(s string) ([]byte, error) {
 		return []byte(s), nil
 	}
 
-	start := strings.IndexAny(s, "{[")
-	if start < 0 {
-		return nil, fmt.Errorf("no JSON value in output")
+	for pos := 0; pos < len(s); {
+		rel := strings.IndexAny(s[pos:], "{[")
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		open := s[start]
+		closeCh := byte('}')
+		if open == '[' {
+			closeCh = ']'
+		}
+		end, balanced := matchBalanced(s, start, open, closeCh)
+		if balanced {
+			candidate := []byte(s[start : end+1])
+			if json.Valid(candidate) {
+				return candidate, nil
+			}
+			pos = end + 1
+			continue
+		}
+		// No balanced close on this candidate; try to salvage whatever
+		// finished elements we have before moving on.
+		if salvaged, err := salvageTruncated(s[start:]); err == nil {
+			return salvaged, nil
+		}
+		pos = start + 1
 	}
-	open := s[start]
-	closeCh := byte('}')
-	if open == '[' {
-		closeCh = ']'
-	}
+	return salvageTruncated(s)
+}
 
+// matchBalanced scans s from start, tracking nesting of open/close, returning
+// the index of the matching close and true on success. Strings (including
+// escape sequences) are excluded from the depth count.
+func matchBalanced(s string, start int, open, close byte) (int, bool) {
 	depth := 0
 	inString := false
 	escaped := false
@@ -460,18 +608,14 @@ func ExtractJSON(s string) ([]byte, error) {
 			inString = true
 		case open:
 			depth++
-		case closeCh:
+		case close:
 			depth--
 			if depth == 0 {
-				candidate := []byte(s[start : i+1])
-				if json.Valid(candidate) {
-					return candidate, nil
-				}
-				return nil, fmt.Errorf("unbalanced or invalid JSON")
+				return i, true
 			}
 		}
 	}
-	return salvageTruncated(s[start:])
+	return -1, false
 }
 
 // salvageTruncated recovers complete findings from a response that was cut off
@@ -540,11 +684,4 @@ func closeContainers(prefix string) ([]byte, bool) {
 		}
 	}
 	return []byte(b.String()), true
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }

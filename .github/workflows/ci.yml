@@ -6,28 +6,150 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Superseded runs on the same ref are cancelled so a slow job cannot hold a
+# runner for the 6-hour default.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Keep in sync with go.mod, Dockerfile, and README.md.
+  GO_VERSION: "1.26.11"
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned to full commit SHAs; the trailing comment records the
+      # mutable major tag the SHA corresponds to. Dependabot bumps both.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.26.10"
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Format
-        run: test -z "$(gofmt -l .)"
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed for:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        run: go test -race ./...
+      # Race detector is the bar (CONTRIBUTING.md); -count=2 defeats the test
+      # cache and re-runs the suite so order-dependent flakes surface.
+      - name: Test (race)
+        run: go test -race -count=2 -timeout 300s ./...
+
+      # A non-race pass catches tests that only fail when the detector is off
+      # (for example timing assumptions that -race perturbs).
+      - name: Test (no race)
+        run: go test -count=1 -timeout 180s ./...
+
+      # The profile is uploaded so a drop is visible in review, and the
+      # per-package floor is enforced by scripts/check-coverage.sh, which reads
+      # the same profile instead of running the suite a second time.
+      - name: Coverage
+        run: |
+          go test -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1
+          ./scripts/check-coverage.sh coverage.out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 7
+
+      # Randomised order surfaces tests that depend on a shared, leaked state.
+      - name: Test (shuffle)
+        run: go test -race -count=1 -shuffle=on -timeout 300s ./...
 
       - name: Vulnerability scan
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        # Pinned: an unpinned @latest makes CI depend on whatever ships next.
+        env:
+          GOVULNCHECK_VERSION: v1.10.0
+        run: go run golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION} ./...
 
       - name: Build
         run: go build -trimpath ./cmd/ekravo-review
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # Rule selection lives in .markdownlint-cli2.yaml; the CLI version is
+      # pinned so a new markdownlint release cannot break the build.
+      - name: Markdown lint
+        run: npx --yes markdownlint-cli2@0.24.2
+
+      # Every documented configuration key (all prefixes; see the script) must
+      # exist in internal/config/config.go.
+      - name: Documented configuration keys
+        run: ./scripts/check-docs.sh
+
+      # Every relative Markdown link must resolve, including heading anchors.
+      - name: Relative links
+        run: ./scripts/check-links.sh
+
+  # The diff parser is the one input surface an attacker controls directly, so
+  # its fuzz target gets wall-clock time instead of seed-corpus-only coverage.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Fuzz diff parser
+        run: go test -run=^$ -fuzz=FuzzParseFilePatch -fuzztime=60s ./internal/diff
+
+  # R14 claims the container runs non-root and validates its configuration.
+  # This job runs the image instead of reading the Dockerfile.
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build image
+        run: docker build -t ekravo-review:ci .
+
+      # A throwaway environment with no credentials must fail as a config
+      # error, not start the bot and not succeed. Real secrets are not needed.
+      - name: Smoke test (-check rejects an empty config)
+        run: |
+          set +e
+          output=$(docker run --rm \
+            --entrypoint /usr/local/bin/ekravo-review \
+            -e GITHUB_TOKEN= \
+            -e GITHUB_APP_ID= \
+            -e LLM_API_KEY= \
+            ekravo-review:ci -check 2>&1)
+          status=$?
+          set -e
+          echo "${output}"
+          if [ "${status}" -eq 0 ]; then
+            echo "::error::-check succeeded with no credentials; the smoke test proves nothing"
+            exit 1
+          fi
+          if ! printf '%s' "${output}" | grep -q 'config error'; then
+            echo "::error::-check failed without a config error"
+            exit 1
+          fi
+          echo "ok: -check exited ${status} with a configuration error"

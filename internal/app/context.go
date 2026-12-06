@@ -12,6 +12,9 @@ import (
 	"github.com/ekravo/Ekravo-review/v2/internal/repocontext"
 )
 
+// defaultWebBase is the public GitHub web host used when no API base is set.
+const defaultWebBase = "https://github.com"
+
 type ghSource struct {
 	c       *githubx.Client
 	webBase string
@@ -49,39 +52,66 @@ func (g ghSource) WebBaseURL() string { return g.webBase }
 
 // webBaseURL maps an API base to the web host used for git clones. GitHub.com
 // serves the API from api.github.com; Enterprise serves /api/v3 on the same
-// host as the web UI.
+// host as its web UI, so the GHES host is preserved. Falling back to
+// github.com would clone a same-named public repository (and send the
+// enterprise credential to the wrong host), so an unparsable base keeps the
+// operator's value and fails loudly instead.
 func webBaseURL(apiBase string) string {
-	u, err := url.Parse(strings.TrimSpace(apiBase))
+	raw := strings.TrimSpace(apiBase)
+	if raw == "" {
+		return defaultWebBase
+	}
+	base := raw
+	if !strings.Contains(base, "://") {
+		// GITHUB_API_URL is sometimes set to "ghe.example.com/api/v3".
+		base = "https://" + base
+	}
+	u, err := url.Parse(base)
 	if err != nil || u.Host == "" {
-		return "https://github.com"
+		return strings.TrimRight(raw, "/")
 	}
 	if strings.EqualFold(u.Host, "api.github.com") {
-		return "https://github.com"
+		return defaultWebBase
 	}
-	return u.Scheme + "://" + u.Host
+	scheme := u.Scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	return scheme + "://" + u.Host
+}
+
+// contextOptions merges the configured context settings onto the engine
+// defaults. Zero values mean "not configured", so a Config literal built by a
+// test or an embedder keeps the production defaults instead of clobbering them
+// with zeros.
+func contextOptions(c config.Context) repocontext.Options {
+	c = c.WithDefaults()
+	opts := repocontext.DefaultOptions()
+	opts.Fetch = c.Fetch
+	opts.CacheDir = c.CacheDir
+	opts.MaxChars = c.MaxChars
+	opts.MaxTotalChars = c.MaxTotalChars
+	opts.MaxFiles = c.MaxFiles
+	opts.MaxFileKB = c.MaxFileKB
+	opts.MaxRepoMB = c.MaxRepoMB
+	opts.CacheRows = c.CacheRows
+	opts.RatioMax = c.RatioMax
+	opts.MinDiffChars = c.MinDiffChars
+	opts.Timeout = c.Timeout
+	opts.Workers = c.Workers
+	opts.Languages = c.Languages
+	opts.Learnings = c.LearningsEnabled()
+	opts.SimHash = c.SimHashEnabled()
+	return opts
 }
 
 func newContextEngine(cfg *config.Config, gh *githubx.Client, log *slog.Logger) (*repocontext.Engine, error) {
-	if cfg.Context.Mode == "off" {
+	// An unset mode means "off": a hand-built Config must not open a cache
+	// directory for a feature it never enabled.
+	if cfg.Context.Mode == "" || cfg.Context.Mode == "off" {
 		return nil, nil
 	}
-	opts := repocontext.DefaultOptions()
-	opts.Fetch = cfg.Context.Fetch
-	opts.CacheDir = cfg.Context.CacheDir
-	opts.MaxChars = cfg.Context.MaxChars
-	opts.MaxTotalChars = cfg.Context.MaxTotalChars
-	opts.MaxFiles = cfg.Context.MaxFiles
-	opts.MaxFileKB = cfg.Context.MaxFileKB
-	opts.MaxRepoMB = cfg.Context.MaxRepoMB
-	opts.CacheRows = cfg.Context.CacheRows
-	opts.RatioMax = cfg.Context.RatioMax
-	opts.MinDiffChars = cfg.Context.MinDiffChars
-	opts.Timeout = cfg.Context.Timeout
-	opts.Workers = cfg.Context.Workers
-	opts.Languages = cfg.Context.Languages
-	opts.Learnings = cfg.Context.Learnings
-	opts.SimHash = cfg.Context.SimHash
-
+	opts := contextOptions(cfg.Context)
 	cache, err := repocontext.OpenCache(opts.CacheDir, opts.CacheRows)
 	if err != nil {
 		return nil, err

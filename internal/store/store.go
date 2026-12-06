@@ -6,10 +6,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -17,16 +21,21 @@ import (
 
 // Review is one review attempt for a (repo, PR, head SHA).
 type Review struct {
-	ID               int64     `json:"id"`
-	Repo             string    `json:"repo"`
-	PR               int       `json:"pr"`
-	Title            string    `json:"title"`
-	URL              string    `json:"url"`
-	HeadSHA          string    `json:"head_sha"`
-	ReviewID         int64     `json:"review_id"`
-	Verdict          string    `json:"verdict"`
-	Findings         int       `json:"findings"`
-	FindingsJSON     string    `json:"-"`
+	ID           int64  `json:"id"`
+	Repo         string `json:"repo"`
+	PR           int    `json:"pr"`
+	Title        string `json:"title"`
+	URL          string `json:"url"`
+	HeadSHA      string `json:"head_sha"`
+	ReviewID     int64  `json:"review_id"`
+	Verdict      string `json:"verdict"`
+	Findings     int    `json:"findings"`
+	FindingsJSON string `json:"-"`
+	// MaxSeverity is the worst finding severity, precomputed on write so the
+	// dashboard list can rank reviews without reading the findings blob. It is
+	// never part of the JSON payload; the list endpoint exposes it as
+	// "severity" instead.
+	MaxSeverity      string    `json:"-"`
 	Model            string    `json:"model"`
 	DurationMS       int64     `json:"duration_ms"`
 	PromptTokens     int       `json:"prompt_tokens"`
@@ -44,18 +53,46 @@ type Review struct {
 
 // Store wraps the SQLite database.
 type Store struct {
-	db *sql.DB
+	db  *sql.DB
+	log *slog.Logger
 
-	learnOnce sync.Once
-	learnErr  error
+	// learnMu guards learnReady and learnErr. A failed schema initialisation
+	// must be retryable, so we cannot use sync.Once here.
+	learnMu    sync.Mutex
+	learnReady bool
+	learnErr   error
+
+	// overviewMu guards the memoised dashboard totals. The totals query is an
+	// unconditional aggregate over every review ever recorded and the dashboard
+	// requests it on every refresh, so one result is reused for
+	// overviewTotalsTTL.
+	overviewMu     sync.Mutex
+	overviewCached Totals
+	overviewAt     time.Time
+	// overviewQueries counts executions of the totals aggregate. Tests use it to
+	// prove the memoisation actually skips the query.
+	overviewQueries atomic.Int64
 }
 
-// Open creates the database and applies the schema.
+// Open creates the database and applies the schema. The database file is
+// created with 0600 permissions and any path containing a ".." segment after
+// cleaning is rejected so a misconfigured path cannot escape the operator's
+// intended directory.
 func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", path)
+	if path == "" {
+		return nil, errors.New("database path is empty")
+	}
+	cleaned := filepath.Clean(path)
+	if hasPathTraversal(cleaned) {
+		return nil, fmt.Errorf("database path %q contains a parent-directory segment", path)
+	}
+	if err := ensureDBFile(cleaned); err != nil {
+		return nil, err
+	}
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", cleaned)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
+		return nil, fmt.Errorf("open %s: %w", cleaned, err)
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(4)
@@ -64,10 +101,10 @@ func Open(path string) (*Store, error) {
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("ping %s: %w", path, err)
+		return nil, fmt.Errorf("ping %s: %w", cleaned, err)
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, log: slog.Default()}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -75,8 +112,66 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// hasPathTraversal returns true when any path segment is the literal "..".
+// filepath.Clean has already collapsed redundant segments, so this catches
+// remaining traversal attempts such as a leading "../etc".
+func hasPathTraversal(p string) bool {
+	sep := string(filepath.Separator)
+	for _, part := range strings.Split(p, sep) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureDBFile creates the database file with 0600 permissions if it does not
+// exist, and tightens the permissions of an existing file that is readable or
+// writable by group or world.
+func ensureDBFile(path string) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." && dir != string(filepath.Separator) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create database directory %s: %w", dir, err)
+		}
+	}
+	info, err := os.Stat(path)
+	switch {
+	case os.IsNotExist(err):
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return fmt.Errorf("create database file %s: %w", path, err)
+		}
+		_ = f.Close()
+		return nil
+	case err != nil:
+		return fmt.Errorf("stat database file %s: %w", path, err)
+	}
+	mode := info.Mode().Perm()
+	if mode&0o077 != 0 {
+		if err := os.Chmod(path, 0o600); err != nil {
+			return fmt.Errorf("database file %s has permissions %o: %w", path, mode, err)
+		}
+	}
+	return nil
+}
+
 func (s *Store) migrate(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
+	// Run every schema change inside a single transaction. A failure rolls
+	// back the whole migration so an interrupted upgrade does not leave the
+	// database half-upgraded.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err := tx.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS reviews (
 	id            INTEGER PRIMARY KEY AUTOINCREMENT,
 	repo          TEXT    NOT NULL,
@@ -88,6 +183,7 @@ CREATE TABLE IF NOT EXISTS reviews (
 	verdict       TEXT    NOT NULL DEFAULT '',
 	findings      INTEGER NOT NULL DEFAULT 0,
 	findings_json TEXT    NOT NULL DEFAULT '',
+	max_severity  TEXT    NOT NULL DEFAULT '',
 	model         TEXT    NOT NULL DEFAULT '',
 	duration_ms   INTEGER NOT NULL DEFAULT 0,
 	files         INTEGER NOT NULL DEFAULT 0,
@@ -109,15 +205,14 @@ CREATE TABLE IF NOT EXISTS settings (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
-`)
-	if err != nil {
+`); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 
 	// Older databases predate the dashboard columns. Add anything missing
 	// instead of dropping the table, so upgrades keep their history.
 	existing := map[string]bool{}
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(reviews)`)
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(reviews)`)
 	if err != nil {
 		return fmt.Errorf("inspect schema: %w", err)
 	}
@@ -141,6 +236,7 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"title", "TEXT NOT NULL DEFAULT ''"},
 		{"url", "TEXT NOT NULL DEFAULT ''"},
 		{"findings_json", "TEXT NOT NULL DEFAULT ''"},
+		{"max_severity", "TEXT NOT NULL DEFAULT ''"},
 		{"duration_ms", "INTEGER NOT NULL DEFAULT 0"},
 		{"files", "INTEGER NOT NULL DEFAULT 0"},
 		{"additions", "INTEGER NOT NULL DEFAULT 0"},
@@ -157,11 +253,72 @@ CREATE TABLE IF NOT EXISTS settings (
 		if existing[c.name] {
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE reviews ADD COLUMN %s %s", c.name, c.ddl)); err != nil {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE reviews ADD COLUMN %s %s", c.name, c.ddl)); err != nil {
 			return fmt.Errorf("add column %s: %w", c.name, err)
 		}
 	}
+	// An upgraded database has findings blobs but no precomputed severity.
+	// Backfill it once so the dashboard list keeps ranking old reviews without
+	// reading their blobs again.
+	if !existing["max_severity"] {
+		if err := backfillMaxSeverity(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration: %w", err)
+	}
+	committed = true
 	return nil
+}
+
+// backfillMaxSeverity fills max_severity for rows written before the column
+// existed. Rows without findings are skipped; the default already matches.
+func backfillMaxSeverity(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, findings_json FROM reviews WHERE findings_json <> ''`)
+	if err != nil {
+		return fmt.Errorf("backfill severity: %w", err)
+	}
+	type pending struct {
+		id       int64
+		severity string
+	}
+	var updates []pending
+	for rows.Next() {
+		var id int64
+		var raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return fmt.Errorf("backfill severity: %w", err)
+		}
+		if sev := HighestSeverity(raw); sev != "" {
+			updates = append(updates, pending{id: id, severity: sev})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("backfill severity: %w", err)
+	}
+	rows.Close()
+
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE reviews SET max_severity = ? WHERE id = ?`, u.severity, u.id); err != nil {
+			return fmt.Errorf("backfill severity for review %d: %w", u.id, err)
+		}
+	}
+	return nil
+}
+
+// SetLogger replaces the structured logger used for operational warnings.
+// It defaults to slog.Default() when Open is called. Passing nil restores the
+// default so callers never have to nil-check the field.
+func (s *Store) SetLogger(log *slog.Logger) {
+	if log == nil {
+		log = slog.Default()
+	}
+	s.log = log
 }
 
 // Close releases the database handle.
@@ -179,11 +336,12 @@ func (s *Store) SaveReview(ctx context.Context, r *Review) error {
 	if r.Merged {
 		merged = 1
 	}
+	r.MaxSeverity = HighestSeverity(r.FindingsJSON)
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO reviews (repo, pr, title, url, head_sha, review_id, verdict, findings,
-	findings_json, model, duration_ms, files, additions, deletions, merged, state,
+	findings_json, max_severity, model, duration_ms, files, additions, deletions, merged, state,
 	prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
 	title         = excluded.title,
 	url           = excluded.url,
@@ -191,6 +349,7 @@ ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
 	verdict       = excluded.verdict,
 	findings      = excluded.findings,
 	findings_json = excluded.findings_json,
+	max_severity  = excluded.max_severity,
 	model         = excluded.model,
 	duration_ms   = excluded.duration_ms,
 	files         = excluded.files,
@@ -205,7 +364,7 @@ ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
 	context_ms        = excluded.context_ms,
 	created_at    = excluded.created_at`,
 		r.Repo, r.PR, r.Title, r.URL, r.HeadSHA, r.ReviewID, r.Verdict, r.Findings,
-		r.FindingsJSON, r.Model, r.DurationMS, r.Files, r.Additions, r.Deletions,
+		r.FindingsJSON, r.MaxSeverity, r.Model, r.DurationMS, r.Files, r.Additions, r.Deletions,
 		merged, r.State, r.PromptTokens, r.CompletionTokens, r.ContextFiles, r.ContextChars,
 		r.ContextMS, r.CreatedAt.Format(time.RFC3339))
 	if err != nil {
@@ -226,8 +385,14 @@ func (s *Store) MarkMerged(ctx context.Context, repo string, pr int, sha string)
 }
 
 // SetPRState records the GitHub state of a pull request on every review row for
-// it. "merged" and "closed" move the review out of the active review queue.
+// it. "merged" and "closed" move the review out of the active review queue. An
+// empty state is a no-op so a caller that has not yet learned the GitHub state
+// cannot wipe a live "open"/"merged"/"closed" row.
 func (s *Store) SetPRState(ctx context.Context, repo string, pr int, state string) error {
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return nil
+	}
 	switch state {
 	case "open", "merged", "closed":
 	default:
@@ -287,8 +452,18 @@ func (s *Store) IsReviewed(ctx context.Context, repo string, pr int, sha string)
 	return true, nil
 }
 
+// reviewSummaryColumns is the dashboard list projection. It deliberately omits
+// findings and findings_json: the blob can run to hundreds of KB per row, and a
+// dashboard page reads up to 100 rows. max_severity carries the one value the
+// list needs from the blob, so the query never touches it.
+const reviewSummaryColumns = `id, repo, pr, title, url, head_sha, review_id, verdict, findings,
+	max_severity, model, duration_ms, files, additions, deletions, merged, state,
+	prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at`
+
+// reviewColumns is the full projection, used by the single-review paths that
+// need the stored findings.
 const reviewColumns = `id, repo, pr, title, url, head_sha, review_id, verdict, findings,
-	findings_json, model, duration_ms, files, additions, deletions, merged, state,
+	findings_json, max_severity, model, duration_ms, files, additions, deletions, merged, state,
 	prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at`
 
 type scanner interface {
@@ -300,7 +475,26 @@ func scanReview(row scanner) (*Review, error) {
 	var createdAt string
 	var merged int
 	if err := row.Scan(&r.ID, &r.Repo, &r.PR, &r.Title, &r.URL, &r.HeadSHA, &r.ReviewID,
-		&r.Verdict, &r.Findings, &r.FindingsJSON, &r.Model, &r.DurationMS,
+		&r.Verdict, &r.Findings, &r.FindingsJSON, &r.MaxSeverity, &r.Model, &r.DurationMS,
+		&r.Files, &r.Additions, &r.Deletions, &merged, &r.State,
+		&r.PromptTokens, &r.CompletionTokens, &r.ContextFiles, &r.ContextChars,
+		&r.ContextMS, &createdAt); err != nil {
+		return nil, err
+	}
+	r.Merged = merged == 1
+	r.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+	return &r, nil
+}
+
+// scanReviewSummary reads a reviewSummaryColumns row. FindingsJSON is left empty
+// because the query does not read it; callers that need it must use ReviewByID
+// or LatestReview.
+func scanReviewSummary(row scanner) (*Review, error) {
+	var r Review
+	var createdAt string
+	var merged int
+	if err := row.Scan(&r.ID, &r.Repo, &r.PR, &r.Title, &r.URL, &r.HeadSHA, &r.ReviewID,
+		&r.Verdict, &r.Findings, &r.MaxSeverity, &r.Model, &r.DurationMS,
 		&r.Files, &r.Additions, &r.Deletions, &merged, &r.State,
 		&r.PromptTokens, &r.CompletionTokens, &r.ContextFiles, &r.ContextChars,
 		&r.ContextMS, &createdAt); err != nil {
@@ -349,6 +543,8 @@ type ReviewFilter struct {
 }
 
 // ListReviews returns newest-first reviews and the total matching the filter.
+// The rows carry summary columns only: FindingsJSON is always empty, so callers
+// that need the stored findings must load the review by ID.
 func (s *Store) ListReviews(ctx context.Context, f ReviewFilter) ([]Review, int, error) {
 	where := []string{"1=1"}
 	args := []any{}
@@ -388,7 +584,7 @@ func (s *Store) ListReviews(ctx context.Context, f ReviewFilter) ([]Review, int,
 
 	queryArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+reviewColumns+` FROM reviews WHERE `+clause+` ORDER BY `+order+` LIMIT ? OFFSET ?`,
+		`SELECT `+reviewSummaryColumns+` FROM reviews WHERE `+clause+` ORDER BY `+order+` LIMIT ? OFFSET ?`,
 		queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list reviews: %w", err)
@@ -397,7 +593,7 @@ func (s *Store) ListReviews(ctx context.Context, f ReviewFilter) ([]Review, int,
 
 	out := make([]Review, 0, limit)
 	for rows.Next() {
-		r, err := scanReview(rows)
+		r, err := scanReviewSummary(rows)
 		if err != nil {
 			return nil, 0, fmt.Errorf("list reviews: %w", err)
 		}
@@ -522,6 +718,54 @@ type Overview struct {
 	Recent []Review `json:"recent"`
 }
 
+// overviewSeriesQuery aggregates the dashboard activity series.
+//
+// The WHERE clause compares the bare created_at column (stored as sortable
+// RFC3339 text) against the first day of the window. Wrapping the column in
+// substr(created_at, 1, 10) -- as it previously did -- made idx_reviews_created
+// unusable, so every overview refresh full-scanned the reviews table.
+const overviewSeriesQuery = `
+SELECT substr(created_at, 1, 10) AS day, COUNT(*), COALESCE(SUM(findings), 0)
+FROM reviews WHERE created_at >= ?
+GROUP BY day ORDER BY day`
+
+// overviewTotalsTTL is how long the dashboard totals are reused. The totals
+// query aggregates the whole reviews table with no predicate, so running it on
+// every refresh is a full scan; a 30 second window keeps the dashboard live
+// while making the scan cost independent of the refresh rate.
+const overviewTotalsTTL = 30 * time.Second
+
+// overviewTotals returns the dashboard totals, re-running the aggregate at most
+// once per overviewTotalsTTL. The mutex is held across the query so concurrent
+// refreshes share one scan instead of stampeding the database.
+func (s *Store) overviewTotals(ctx context.Context) (Totals, error) {
+	s.overviewMu.Lock()
+	defer s.overviewMu.Unlock()
+	if !s.overviewAt.IsZero() && time.Since(s.overviewAt) < overviewTotalsTTL {
+		return s.overviewCached, nil
+	}
+
+	var t Totals
+	s.overviewQueries.Add(1)
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*),
+	COALESCE(SUM(CASE WHEN verdict = 'approve' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN verdict = 'changes' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN verdict = 'suggestions' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(findings), 0),
+	COUNT(DISTINCT repo),
+	COALESCE(SUM(merged), 0),
+	COALESCE(SUM(files), 0)
+FROM reviews`).Scan(&t.Reviews, &t.Approve, &t.Changes, &t.Suggestions,
+		&t.Findings, &t.Repos, &t.Merged, &t.Files)
+	if err != nil {
+		return Totals{}, fmt.Errorf("overview totals: %w", err)
+	}
+	s.overviewCached = t
+	s.overviewAt = time.Now()
+	return t, nil
+}
+
 // Overview aggregates totals, a daily series, and recent reviews.
 func (s *Store) Overview(ctx context.Context, days int) (*Overview, error) {
 	if days < 1 {
@@ -533,28 +777,15 @@ func (s *Store) Overview(ctx context.Context, days int) (*Overview, error) {
 
 	out := &Overview{Totals: Totals{}, Series: make([]Day, 0, days), Recent: []Review{}}
 
-	err := s.db.QueryRowContext(ctx, `
-SELECT COUNT(*),
-	COALESCE(SUM(CASE WHEN verdict = 'approve' THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN verdict = 'changes' THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN verdict = 'suggestions' THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(findings), 0),
-	COUNT(DISTINCT repo),
-	COALESCE(SUM(merged), 0),
-	COALESCE(SUM(files), 0)
-FROM reviews`).Scan(&out.Totals.Reviews, &out.Totals.Approve, &out.Totals.Changes,
-		&out.Totals.Suggestions, &out.Totals.Findings, &out.Totals.Repos,
-		&out.Totals.Merged, &out.Totals.Files)
+	totals, err := s.overviewTotals(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("overview totals: %w", err)
+		return nil, err
 	}
+	out.Totals = totals
 
 	start := time.Now().UTC().AddDate(0, 0, -(days - 1))
 	startDay := start.Format("2006-01-02")
-	rows, err := s.db.QueryContext(ctx, `
-SELECT substr(created_at, 1, 10) AS day, COUNT(*), COALESCE(SUM(findings), 0)
-FROM reviews WHERE substr(created_at, 1, 10) >= ?
-GROUP BY day ORDER BY day`, startDay)
+	rows, err := s.db.QueryContext(ctx, overviewSeriesQuery, startDay)
 	if err != nil {
 		return nil, fmt.Errorf("overview series: %w", err)
 	}
@@ -639,6 +870,11 @@ func (r *Review) ParseFindings() []json.RawMessage {
 
 // ImportLegacy migrates the old .processed_prs.json format. Both shapes are
 // accepted: {"repo":{"12":"sha"}} and {"repo":[12,13]}.
+//
+// Legacy rows are inserted with INSERT OR IGNORE so re-running `-migrate`
+// preserves any review already recorded for the same (repo, pr, head_sha).
+// Without this guard the legacy migration would overwrite real history with a
+// placeholder "legacy" verdict every time the operator re-runs it.
 func (s *Store) ImportLegacy(ctx context.Context, path string) (int, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -650,6 +886,7 @@ func (s *Store) ImportLegacy(ctx context.Context, path string) (int, error) {
 		return 0, fmt.Errorf("parse legacy state: %w", err)
 	}
 
+	now := time.Now().UTC().Format(time.RFC3339)
 	count := 0
 	for repo, value := range raw {
 		var byPR map[string]string
@@ -659,10 +896,11 @@ func (s *Store) ImportLegacy(ctx context.Context, path string) (int, error) {
 				if _, err := fmt.Sscanf(prStr, "%d", &pr); err != nil {
 					continue
 				}
-				if err := s.SaveReview(ctx, &Review{Repo: repo, PR: pr, HeadSHA: sha, Verdict: "legacy"}); err != nil {
+				n, err := s.legacyInsert(ctx, repo, pr, sha, now)
+				if err != nil {
 					return count, err
 				}
-				count++
+				count += n
 			}
 			continue
 		}
@@ -670,12 +908,30 @@ func (s *Store) ImportLegacy(ctx context.Context, path string) (int, error) {
 		var list []int
 		if err := json.Unmarshal(value, &list); err == nil {
 			for _, pr := range list {
-				if err := s.SaveReview(ctx, &Review{Repo: repo, PR: pr, Verdict: "legacy"}); err != nil {
+				n, err := s.legacyInsert(ctx, repo, pr, "", now)
+				if err != nil {
 					return count, err
 				}
-				count++
+				count += n
 			}
 		}
 	}
 	return count, nil
+}
+
+// legacyInsert writes one legacy review row, skipping it when a real review
+// already exists for the (repo, pr, head_sha) tuple. It returns the number of
+// rows actually inserted so the caller can report accurate progress.
+func (s *Store) legacyInsert(ctx context.Context, repo string, pr int, headSHA, createdAt string) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+INSERT OR IGNORE INTO reviews (repo, pr, title, url, head_sha, review_id, verdict, findings,
+	findings_json, model, duration_ms, files, additions, deletions, merged, state,
+	prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at)
+VALUES (?, ?, '', '', ?, 0, 'legacy', 0, '', '', 0, 0, 0, 0, 0, '', 0, 0, 0, 0, 0, ?)`,
+		repo, pr, headSHA, createdAt)
+	if err != nil {
+		return 0, fmt.Errorf("import legacy: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }

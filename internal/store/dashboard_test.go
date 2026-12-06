@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -210,5 +212,130 @@ func TestListReviewsSortsByRepository(t *testing.T) {
 	if len(byRepo) != 3 || byRepo[0].Repo != "o/a" || byRepo[0].PR != 2 ||
 		byRepo[1].Repo != "o/b" || byRepo[1].PR != 3 || byRepo[2].PR != 1 {
 		t.Fatalf("repo order = %+v", byRepo)
+	}
+}
+
+// TestOverviewSeriesUsesCreatedAtIndex guards the dashboard's hottest query.
+// The series window filter must compare the bare created_at column so SQLite
+// can use idx_reviews_created; wrapping it in substr() forced a full scan.
+func TestOverviewSeriesUsesCreatedAtIndex(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Enough rows that a full table scan is never the cheaper plan.
+	for i := 0; i < 200; i++ {
+		r := Review{
+			Repo:      "o/r",
+			PR:        i,
+			HeadSHA:   fmt.Sprintf("sha-%d", i),
+			Verdict:   "approve",
+			CreatedAt: now.AddDate(0, 0, -(i % 30)),
+		}
+		if err := s.SaveReview(ctx, &r); err != nil {
+			t.Fatalf("SaveReview: %v", err)
+		}
+	}
+
+	startDay := now.AddDate(0, 0, -6).Format("2006-01-02")
+	rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+overviewSeriesQuery, startDay)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+
+	var plan []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatalf("scan plan row: %v", err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	used := false
+	for _, step := range plan {
+		if strings.Contains(step, "idx_reviews_created") {
+			used = true
+		}
+	}
+	if !used {
+		t.Fatalf("series query does not use idx_reviews_created; plan = %v", plan)
+	}
+
+	// The window semantics must not change: the series still covers the whole
+	// first day of the requested range.
+	ov, err := s.Overview(ctx, 7)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	if len(ov.Series) != 7 {
+		t.Fatalf("series length = %d, want 7", len(ov.Series))
+	}
+	total := 0
+	for _, d := range ov.Series {
+		total += d.Reviews
+	}
+	if total != 49 {
+		t.Fatalf("series reviews = %d, want 49 (200 rows spread over 30 days)", total)
+	}
+}
+
+// TestOverviewTotalsAreMemoised guards the dashboard's other full scan. The
+// totals aggregate has no predicate, so it scans the whole reviews table; a
+// second overview refresh inside the memoisation window must not run it again.
+func TestOverviewTotalsAreMemoised(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+
+	r := Review{Repo: "o/a", PR: 1, HeadSHA: "m1", Verdict: "approve", Findings: 2}
+	if err := s.SaveReview(ctx, &r); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+
+	first, err := s.Overview(ctx, 7)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	if first.Totals.Reviews != 1 {
+		t.Fatalf("totals = %+v, want one review", first.Totals)
+	}
+	if got := s.overviewQueries.Load(); got != 1 {
+		t.Fatalf("totals queries = %d, want 1", got)
+	}
+
+	second, err := s.Overview(ctx, 7)
+	if err != nil {
+		t.Fatalf("second Overview: %v", err)
+	}
+	if got := s.overviewQueries.Load(); got != 1 {
+		t.Fatalf("totals queries after a second call = %d, want 1 (memoised)", got)
+	}
+	if second.Totals != first.Totals {
+		t.Fatalf("memoised totals = %+v, want %+v", second.Totals, first.Totals)
+	}
+
+	// Once the window has elapsed the aggregate runs again and picks up the
+	// newer row.
+	if err := s.SaveReview(ctx, &Review{Repo: "o/b", PR: 2, HeadSHA: "m2", Verdict: "changes"}); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+	s.overviewMu.Lock()
+	s.overviewAt = time.Now().Add(-2 * overviewTotalsTTL)
+	s.overviewMu.Unlock()
+
+	third, err := s.Overview(ctx, 7)
+	if err != nil {
+		t.Fatalf("third Overview: %v", err)
+	}
+	if got := s.overviewQueries.Load(); got != 2 {
+		t.Fatalf("totals queries after the window = %d, want 2", got)
+	}
+	if third.Totals.Reviews != 2 {
+		t.Fatalf("refreshed totals = %+v, want two reviews", third.Totals)
 	}
 }

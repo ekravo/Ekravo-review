@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +52,17 @@ type Bot struct {
 	IgnorePatterns  []string
 	MaxFiles        int
 	MaxLinesPerFile int
+	// TrustedLogins lists GitHub logins that may run privileged bot commands
+	// even when they are not OWNER/MEMBER/COLLABORATOR on the repository. The
+	// list is matched case-insensitively. Use this for service bots or
+	// out-of-org maintainers; never include public human accounts.
+	TrustedLogins []string
+	// WatermarkFile is where polling mode persists its per-repository comment
+	// watermark and processed-comment dedupe set, so a restart does not replay
+	// historical commands and an edited comment never runs twice. Defaults to
+	// poller-watermark.json next to the database (DB_PATH). Set
+	// POLLER_WATERMARK_FILE to override; an empty value disables persistence.
+	WatermarkFile string
 }
 
 type LLM struct {
@@ -61,6 +75,13 @@ type LLM struct {
 	ChunkChars      int
 	MaxFindings     int
 	ReasoningEffort string
+	// AllowedHosts lists extra hosts that may receive the API key even
+	// though they are not in the built-in provider list. Entries are bare
+	// hostnames ("llm.corp.example") or suffix patterns ("*.corp.example").
+	// The list comes from LLM_ALLOWED_HOSTS; see ValidateEndpointURL for the
+	// exact rules. An empty list falls back to LLM_ALLOWED_HOSTS so
+	// embedders that build config literals keep the documented escape hatch.
+	AllowedHosts []string
 }
 
 // Context controls repository-wide retrieval.
@@ -79,8 +100,91 @@ type Context struct {
 	Timeout       time.Duration
 	Workers       int
 	Languages     []string
-	Learnings     bool
-	SimHash       bool
+	// Learnings and SimHash are tri-state: nil means "not configured", which
+	// keeps the documented default (both on). They are pointers so a
+	// zero-value Context built by an embedder or a test cannot silently
+	// switch the feature off.
+	Learnings *bool
+	SimHash   *bool
+}
+
+// LearningsEnabled reports whether stored learnings are injected into review
+// prompts. Unset keeps the documented default (on).
+func (c Context) LearningsEnabled() bool { return c.Learnings == nil || *c.Learnings }
+
+// SimHashEnabled reports whether similar-code detection is used. Unset keeps
+// the documented default (on).
+func (c Context) SimHashEnabled() bool { return c.SimHash == nil || *c.SimHash }
+
+// DefaultContext is the documented default for repository context retrieval.
+// Load and WithDefaults both use it so an unset field always resolves to the
+// same value.
+func DefaultContext() Context {
+	on := true
+	return Context{
+		Mode: "off", Fetch: "auto", CacheDir: ".ekravo-context",
+		MaxChars: 10_000, MaxTotalChars: 30_000, MaxFiles: 8, MaxFileKB: 512,
+		MaxRepoMB: 200, CacheRows: 200_000, RatioMax: 0.35, MinDiffChars: 400,
+		Timeout:   20 * time.Second,
+		Learnings: &on, SimHash: &on,
+	}
+}
+
+// WithDefaults fills every unset field with its documented default. A zero
+// value means "not configured": a Config literal built by a test or an
+// embedder must keep the production defaults instead of switching every bound
+// to zero.
+func (c Context) WithDefaults() Context {
+	d := DefaultContext()
+	if c.Mode != "" {
+		d.Mode = c.Mode
+	}
+	if c.Fetch != "" {
+		d.Fetch = c.Fetch
+	}
+	if c.CacheDir != "" {
+		d.CacheDir = c.CacheDir
+	}
+	if c.MaxChars > 0 {
+		d.MaxChars = c.MaxChars
+	}
+	if c.MaxTotalChars > 0 {
+		d.MaxTotalChars = c.MaxTotalChars
+	}
+	if c.MaxFiles > 0 {
+		d.MaxFiles = c.MaxFiles
+	}
+	if c.MaxFileKB > 0 {
+		d.MaxFileKB = c.MaxFileKB
+	}
+	if c.MaxRepoMB > 0 {
+		d.MaxRepoMB = c.MaxRepoMB
+	}
+	if c.CacheRows > 0 {
+		d.CacheRows = c.CacheRows
+	}
+	if c.RatioMax > 0 {
+		d.RatioMax = c.RatioMax
+	}
+	if c.MinDiffChars > 0 {
+		d.MinDiffChars = c.MinDiffChars
+	}
+	if c.Timeout > 0 {
+		d.Timeout = c.Timeout
+	}
+	if c.Workers > 0 {
+		d.Workers = c.Workers
+	}
+	if len(c.Languages) > 0 {
+		d.Languages = append([]string(nil), c.Languages...)
+	}
+	if c.Learnings != nil {
+		d.Learnings = c.Learnings
+	}
+	if c.SimHash != nil {
+		d.SimHash = c.SimHash
+	}
+	return d
 }
 
 // Research controls the hosted web lookup used to verify external claims.
@@ -141,6 +245,8 @@ func Load() (*Config, error) {
 			IgnorePatterns:  envListDefault("IGNORE_FILE_PATTERNS", defaultIgnorePatterns),
 			MaxFiles:        envInt("MAX_FILES_IN_DIFF", 100),
 			MaxLinesPerFile: envInt("MAX_LINES_PER_FILE", 2000),
+			TrustedLogins:   envList("BOT_TRUSTED_LOGINS"),
+			WatermarkFile:   envString("POLLER_WATERMARK_FILE", ""),
 		},
 		LLM: LLM{
 			BaseURL: envString("LLM_BASE_URL", "https://ekravo.com/v1"),
@@ -151,6 +257,7 @@ func Load() (*Config, error) {
 			ChunkChars:      envInt("LLM_CHUNK_CHARS", 120_000),
 			MaxFindings:     envInt("MAX_FINDINGS", 25),
 			ReasoningEffort: strings.ToLower(envString("LLM_REASONING_EFFORT", "none")),
+			AllowedHosts:    envList("LLM_ALLOWED_HOSTS"),
 		}, Context: Context{
 			Mode:          strings.ToLower(envString("CONTEXT_MODE", "off")),
 			Fetch:         strings.ToLower(envString("CONTEXT_FETCH", "auto")),
@@ -166,8 +273,8 @@ func Load() (*Config, error) {
 			Timeout:       envDuration("CONTEXT_TIMEOUT", 20*time.Second),
 			Workers:       envInt("CONTEXT_PARSE_WORKERS", 0),
 			Languages:     envList("CONTEXT_LANGS"),
-			Learnings:     envBool("CONTEXT_LEARNINGS", true),
-			SimHash:       envBool("CONTEXT_SIMHASH", true),
+			Learnings:     envBoolPtr("CONTEXT_LEARNINGS", true),
+			SimHash:       envBoolPtr("CONTEXT_SIMHASH", true),
 		}, Research: Research{
 			Enabled:    envBool("WEB_RESEARCH", true),
 			MaxQueries: envInt("WEB_RESEARCH_MAX_QUERIES", 3),
@@ -190,6 +297,13 @@ func Load() (*Config, error) {
 
 	c.GitHub.PrivateKeyPEM = loadPrivateKey()
 
+	// Keep the poller state next to the database unless the operator picked a
+	// path explicitly. The database directory is already writable and backed up
+	// with the rest of the bot's state.
+	if c.Bot.WatermarkFile == "" && c.Store.Path != "" {
+		c.Bot.WatermarkFile = filepath.Join(filepath.Dir(c.Store.Path), "poller-watermark.json")
+	}
+
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -211,6 +325,28 @@ func (c *Config) Validate() error {
 	}
 	if len(c.LLM.Models) == 0 {
 		problems = append(problems, "set LLM_MODELS")
+	}
+	// The API key is a bearer credential: refuse to start with a base URL that
+	// would send it somewhere unapproved instead of failing later on the hot
+	// review path. Loopback and the built-in provider list need no extra
+	// configuration; anything else must be named in LLM_ALLOWED_HOSTS.
+	if strings.TrimSpace(c.LLM.BaseURL) != "" {
+		if err := ValidateEndpointURL(c.LLM.BaseURL, EffectiveAllowedHosts(c.LLM.AllowedHosts)); err != nil {
+			problems = append(problems, fmt.Sprintf("LLM_BASE_URL is not usable: %v; add the host to LLM_ALLOWED_HOSTS if you trust it", err))
+		}
+	}
+	// The installation token and the App JWT ride on every GitHub request, so
+	// GITHUB_API_URL gets the same treatment as LLM_BASE_URL: https is
+	// mandatory except for a loopback host.
+	if strings.TrimSpace(c.GitHub.BaseURL) != "" {
+		if err := ValidateGitHubAPIURL(c.GitHub.BaseURL); err != nil {
+			problems = append(problems, fmt.Sprintf("GITHUB_API_URL is not usable: %v", err))
+		}
+	}
+	for _, entry := range c.LLM.AllowedHosts {
+		if _, ok := normalizeAllowedHost(entry); !ok {
+			problems = append(problems, fmt.Sprintf("LLM_ALLOWED_HOSTS entry %q is not a bare hostname (use \"host.example\" or \"*.example\")", entry))
+		}
 	}
 	if c.Bot.Workers < 1 {
 		problems = append(problems, "WORKERS must be at least 1")
@@ -261,6 +397,379 @@ func (c *Config) Validate() error {
 
 // WebhookMode reports whether the bot should serve webhooks instead of polling.
 func (c *Config) WebhookMode() bool { return c.Bot.WebhookSecret != "" }
+
+// IsLoopbackAddr reports whether an HTTP listen address binds only to the
+// loopback interface. An empty host (":8090", "0.0.0.0:8090", "[::]:8090")
+// listens on every interface and is therefore not loopback. Unparseable
+// addresses are treated as public so a typo fails closed.
+//
+// The HTTP server uses this to decide whether an untokened dashboard may be
+// served: it can never be exposed beyond the local host without a token.
+func IsLoopbackAddr(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		// Accept a bare host without a port so "localhost" works too.
+		host = addr
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// repoNamePattern is the only shape a watch-list entry may take: a GitHub
+// owner/repo pair made of characters that cannot alter a URL path.
+var repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// MaxRepoNameLen bounds a watch-list entry well above GitHub's own limits
+// (39-char owners, 100-char repositories).
+const MaxRepoNameLen = 140
+
+// ValidRepoName reports whether name is a safe GitHub "owner/repo"
+// identifier. Watch-list names come from the dashboard and the stored settings
+// row and are interpolated into authenticated GitHub API paths, so anything
+// that could change that path -- an extra slash, "..", a query string, a
+// fragment, or a control character -- must be rejected before use.
+func ValidRepoName(name string) bool {
+	if name == "" || name != strings.TrimSpace(name) || len(name) > MaxRepoNameLen {
+		return false
+	}
+	if strings.ContainsAny(name, "?#\\") || strings.Contains(name, "..") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return repoNamePattern.MatchString(name)
+}
+
+// Endpoint security
+//
+// Both the LLM client and the web-research client send a bearer token to the
+// configured base URL. A typo, a copied .env, or a hostile dotfile must not be
+// able to exfiltrate that credential, so every endpoint is checked before any
+// request is made:
+//
+//   - loopback hosts (127.0.0.1, ::1, localhost) may use http or https, so
+//     local OpenAI-compatible servers (Ollama, LM Studio, llama.cpp, vLLM) keep
+//     working;
+//   - every other host must use https AND be either a well-known provider
+//     (ekravo.com, OpenRouter, DeepSeek, Anthropic, Google Gemini, OpenAI, and
+//     similar) or a host named in LLM_ALLOWED_HOSTS;
+//   - everything else is rejected before a single byte is sent.
+//
+// LLM_ALLOWED_HOSTS is a comma-separated list of bare hostnames or suffix
+// patterns, for example:
+//
+//	LLM_ALLOWED_HOSTS=llm.corp.example,*.gateway.internal,litellm.example:8443
+//
+// Schemes, paths, and trailing slashes in entries are ignored; ports are
+// ignored because matching is done on the hostname only. A "*.example" entry
+// matches subdomains but not the bare domain itself. The variable is only read
+// when the AllowedHosts field is empty, so configuration loaded by Load always
+// wins.
+
+// knownProviderHosts is the built-in allowlist of credential-safe LLM hosts.
+// Keep entries lowercase; exact hosts are matched after normalisation.
+var knownProviderHosts = []string{
+	"ekravo.com",
+	"api.openai.com",
+	"api.anthropic.com",
+	"openrouter.ai",
+	"api.openrouter.ai",
+	"generativelanguage.googleapis.com",
+	"api.deepseek.com",
+	"api.mistral.ai",
+	"api.groq.com",
+	"api.together.xyz",
+	"api.fireworks.ai",
+	"api.x.ai",
+	"api.cohere.com",
+	"api.perplexity.ai",
+	"api.cerebras.ai",
+	"api.novita.ai",
+	"api.deepinfra.com",
+	"api.sambanova.ai",
+	"api.huggingface.co",
+	"router.huggingface.co",
+	"api-inference.huggingface.co",
+	"api.ollama.com",
+	"ollama.com",
+	"models.inference.ai.azure.com",
+	"dashscope.aliyuncs.com",
+	"api.moonshot.cn",
+	"open.bigmodel.cn",
+	"api.minimax.chat",
+	"api.hyperbolic.xyz",
+	"api.githubcopilot.com",
+}
+
+// knownProviderSuffixes covers regional and per-project hostnames of providers
+// already trusted above (Google Vertex AI, Azure OpenAI, and provider-owned
+// subdomains).
+var knownProviderSuffixes = []string{
+	".ekravo.com",
+	".openai.com",
+	".anthropic.com",
+	".openrouter.ai",
+	".googleapis.com",
+	".deepseek.com",
+	".mistral.ai",
+	".groq.com",
+	".together.xyz",
+	".fireworks.ai",
+	".x.ai",
+	".cohere.com",
+	".perplexity.ai",
+	".cerebras.ai",
+	".novita.ai",
+	".deepinfra.com",
+	".sambanova.ai",
+	".huggingface.co",
+	".openai.azure.com",
+	".cognitiveservices.azure.com",
+	".moonshot.cn",
+	".bigmodel.cn",
+	".minimax.chat",
+	".ollama.com",
+	".hyperbolic.xyz",
+	".githubcopilot.com",
+}
+
+// KnownProviderHosts returns a copy of the built-in provider allowlist. It
+// exists so operators (and tests) can see exactly what is trusted by default.
+func KnownProviderHosts() []string {
+	return append([]string(nil), knownProviderHosts...)
+}
+
+// EffectiveAllowedHosts returns the operator allowlist, falling back to
+// LLM_ALLOWED_HOSTS when the configured field is empty. Both clients and
+// Validate use it so they always agree on what is approved.
+func EffectiveAllowedHosts(configured []string) []string {
+	if len(configured) > 0 {
+		return NormalizeAllowedHosts(configured)
+	}
+	return AllowedHostsFromEnv()
+}
+
+// AllowedHostsFromEnv parses LLM_ALLOWED_HOSTS.
+func AllowedHostsFromEnv() []string {
+	return NormalizeAllowedHosts(splitList(os.Getenv("LLM_ALLOWED_HOSTS")))
+}
+
+// NormalizeAllowedHosts lowercases, strips schemes/paths/ports, and drops
+// entries that are not bare hostnames. Duplicates are removed in place.
+func NormalizeAllowedHosts(entries []string) []string {
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		host, ok := normalizeAllowedHost(entry)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		out = append(out, host)
+	}
+	return out
+}
+
+// normalizeAllowedHost turns one allowlist entry into a matchable host pattern.
+func normalizeAllowedHost(entry string) (string, bool) {
+	h := strings.ToLower(strings.TrimSpace(entry))
+	wildcard := false
+	if strings.HasPrefix(h, "*.") {
+		wildcard = true
+		h = h[2:]
+	}
+	if i := strings.Index(h, "://"); i >= 0 {
+		h = h[i+3:]
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.Trim(h, "[]")
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || !validHostChars(h) {
+		return "", false
+	}
+	if wildcard {
+		return "*." + h, true
+	}
+	return h, true
+}
+
+// validHostChars reports whether h looks like a hostname or IP literal.
+func validHostChars(h string) bool {
+	for _, r := range h {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '.', r == ':', r == '_':
+		default:
+			return false
+		}
+	}
+	return !strings.HasPrefix(h, ".") && !strings.HasSuffix(h, ".") && !strings.HasPrefix(h, "-")
+}
+
+// normalizeHost lowercases a URL hostname and removes IPv6 brackets and a
+// trailing root dot.
+func normalizeHost(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.Trim(h, "[]")
+	return strings.TrimSuffix(h, ".")
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP.
+func IsLoopbackHost(host string) bool {
+	h := normalizeHost(host)
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// EndpointHostAllowed reports whether host may receive the API key.
+func EndpointHostAllowed(host string, extraHosts []string) bool {
+	h := normalizeHost(host)
+	if h == "" {
+		return false
+	}
+	for _, known := range knownProviderHosts {
+		if h == known {
+			return true
+		}
+	}
+	for _, suffix := range knownProviderSuffixes {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	for _, entry := range extraHosts {
+		if strings.HasPrefix(entry, "*.") {
+			suffix := entry[1:] // keep the leading dot
+			if strings.HasSuffix(h, suffix) && len(h) > len(suffix) {
+				return true
+			}
+			continue
+		}
+		if h == entry {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateEndpointURL enforces the credential-leak guard rails described
+// above. It is shared by the LLM and web-research clients so the two cannot
+// drift apart.
+func ValidateEndpointURL(rawURL string, extraHosts []string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("base URL is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("base URL %q: %w", trimmed, err)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+	default:
+		return fmt.Errorf("base URL %q: scheme %q is not allowed (want https)", trimmed, u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("base URL %q: missing host", trimmed)
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("base URL %q: missing host", trimmed)
+	}
+	if IsLoopbackHost(host) {
+		return nil
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("base URL %q: remote host %q requires https", trimmed, host)
+	}
+	if !EndpointHostAllowed(host, extraHosts) {
+		return fmt.Errorf("base URL %q: host %q is not an approved provider; add it to LLM_ALLOWED_HOSTS to allow it", trimmed, host)
+	}
+	return nil
+}
+
+// ValidateGitHubAPIURL guards GITHUB_API_URL. The base URL carries the
+// installation token and the private-key-signed App JWT on every request, so
+// only https is accepted; a loopback host may use http for a local GitHub
+// Enterprise or test double. It reuses the ValidateEndpointURL rule shape but
+// does not restrict the host, because GitHub Enterprise servers are arbitrary
+// operator-chosen hostnames and there is no allowlist.
+func ValidateGitHubAPIURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("base URL is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("base URL %q: %w", trimmed, err)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+	default:
+		return fmt.Errorf("base URL %q: scheme %q is not allowed (want https)", trimmed, u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("base URL %q: missing host", trimmed)
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("base URL %q: missing host", trimmed)
+	}
+	if IsLoopbackHost(host) {
+		return nil
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("base URL %q: remote host %q requires https", trimmed, host)
+	}
+	return nil
+}
+
+// GitHubRedirectAllowed reports whether the GitHub client may follow a
+// redirect to target. A token-bearing request must never be downgraded to
+// cleartext on a non-loopback host.
+func GitHubRedirectAllowed(target *url.URL) bool {
+	if target == nil {
+		return false
+	}
+	switch target.Scheme {
+	case "https":
+		return true
+	case "http":
+		return IsLoopbackHost(target.Hostname())
+	default:
+		return false
+	}
+}
 
 // hostedLLM reports whether the endpoint is the managed Ekravo gateway, which
 // always needs a key. Local OpenAI-compatible servers (Ollama, LM Studio,
@@ -361,6 +870,13 @@ func envFloat(key string, def float64) float64 {
 		}
 	}
 	return def
+}
+
+// envBoolPtr is envBool for tri-state settings: the pointer records that the
+// operator configured the value, so a zero-value Config keeps the default.
+func envBoolPtr(key string, def bool) *bool {
+	v := envBool(key, def)
+	return &v
 }
 
 func envBool(key string, def bool) bool {

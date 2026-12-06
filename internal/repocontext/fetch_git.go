@@ -14,6 +14,11 @@ import (
 // when there are few enough of them. Sparse checkout keeps a monorepo within a
 // fraction of its full size.
 func fetchGit(ctx context.Context, src Source, repo, ref, dir string, changed []string) error {
+	// Reject option-like and otherwise unsafe refs before git ever runs: a ref
+	// such as "--upload-pack=..." would otherwise be parsed as a git flag.
+	if err := validateRef(ref); err != nil {
+		return err
+	}
 	git, err := exec.LookPath("git")
 	if err != nil {
 		return errors.New("git is not installed")
@@ -52,13 +57,16 @@ func fetchGit(ctx context.Context, src Source, repo, ref, dir string, changed []
 	_ = runGit(ctx, git, dir, env, "config", "core.sparseCheckout", "true")
 	_ = runGit(ctx, git, dir, env, "sparse-checkout", "init", "--cone")
 	if dirs := sparseDirs(changed); len(dirs) > 0 {
-		args := append([]string{"sparse-checkout", "set"}, dirs...)
+		// "--" terminates option parsing so a repository-controlled directory
+		// name can never be read as a sparse-checkout flag.
+		args := append([]string{"sparse-checkout", "set", "--"}, dirs...)
 		if err := runGit(ctx, git, dir, env, args...); err != nil {
 			return err
 		}
 	}
 
-	if err := runGit(ctx, git, dir, env, "fetch", "--depth=1", "--filter=blob:none", "origin", ref); err != nil {
+	// "--" terminates option parsing so the ref can never be read as a flag.
+	if err := runGit(ctx, git, dir, env, "fetch", "--depth=1", "--filter=blob:none", "origin", "--", ref); err != nil {
 		// Never substitute the default branch: context must be pinned to the
 		// PR's base commit. Let the caller fall back to the ref-pinned API.
 		return fmt.Errorf("fetch %s: %w", ref, err)
@@ -95,7 +103,9 @@ func sparseDirs(changed []string) []string {
 			continue
 		}
 		top := strings.Split(dir, "/")[0]
-		if top == "" || seen[top] {
+		// A directory whose first byte is '-' would be parsed as a git option,
+		// even behind "--" it is not a directory git can check out.
+		if top == "" || top[0] == '-' || seen[top] {
 			continue
 		}
 		seen[top] = true

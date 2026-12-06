@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ekravo/Ekravo-review/v2/internal/diff"
@@ -20,6 +22,11 @@ const (
 	maxIndexFiles = 20_000
 	maxIndexBytes = 96 << 20
 	manifestName  = ".ekravo-manifest.json"
+	// contextSweepInterval is how many ensure calls pass between sweeps of
+	// expired in-memory index entries. Expired entries are also dropped when
+	// they are looked up; the periodic sweep reclaims the ones that are never
+	// requested again.
+	contextSweepInterval = 32
 )
 
 // Engine owns fetched repositories, indexes, and the parse cache. It is safe
@@ -30,8 +37,15 @@ type Engine struct {
 	cache  *Cache
 	log    *slog.Logger
 
-	mu      sync.Mutex
-	entries map[string]*indexEntry
+	// entries bounds the built indexes kept in memory: one entry per repo@sha,
+	// evicted least-recently-used first and expired after Options.ContextEntryTTL.
+	entries *indexEntryCache
+	// mu serialises the miss path so exactly one build runs per repo@sha while
+	// concurrent reviews share the pending entry.
+	mu sync.Mutex
+	// ensures counts ensure calls so expired entries are swept occasionally
+	// instead of on every lookup.
+	ensures atomic.Int64
 }
 
 type indexEntry struct {
@@ -41,12 +55,44 @@ type indexEntry struct {
 	err   error
 }
 
+// isReady reports whether the build for the entry has finished. A nil ready
+// channel is treated as ready, which only happens for entries a test builds by
+// hand.
+func (e *indexEntry) isReady() bool {
+	if e == nil || e.ready == nil {
+		return true
+	}
+	select {
+	case <-e.ready:
+		return true
+	default:
+		return false
+	}
+}
+
 // New builds an engine. A nil logger is allowed.
+//
+// Zero-valued limits are replaced with the production defaults: a hand-built
+// Options{} would otherwise pass a zero timeout to context.WithTimeout, which
+// produces an already-expired deadline and silently disables repo context for
+// every review.
 func New(source Source, opts Options, cache *Cache, log *slog.Logger) *Engine {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{source: source, opts: opts, cache: cache, log: log, entries: map[string]*indexEntry{}}
+	if opts.Timeout <= 0 {
+		opts.Timeout = DefaultOptions().Timeout
+	}
+	if opts.MaxContextEntries <= 0 {
+		opts.MaxContextEntries = defaultMaxContextEntries
+	}
+	return &Engine{
+		source:  source,
+		opts:    opts,
+		cache:   cache,
+		log:     log,
+		entries: newIndexEntryCache(opts.MaxContextEntries, opts.MaxContextBytes, opts.ContextEntryTTL),
+	}
 }
 
 // Close releases the cache.
@@ -81,7 +127,7 @@ func (e *Engine) Context(ctx context.Context, repo, sha string, section []*diff.
 		return "", Stats{Partial: true, IndexSource: buildStats.IndexSource}
 	}
 
-	text, stats := ix.Retrieve(section, e.opts)
+	text, stats := ix.RetrieveContext(buildCtx, section, e.opts)
 	stats.Partial = ix.Partial
 	stats.IndexMS = buildStats.IndexMS
 	stats.Fetched = buildStats.Fetched
@@ -94,8 +140,11 @@ func (e *Engine) Context(ctx context.Context, repo, sha string, section []*diff.
 
 func (e *Engine) ensure(ctx context.Context, repo, sha string, section []*diff.File) (*Index, Stats, error) {
 	key := repo + "@" + sha
+	if e.ensures.Add(1)%contextSweepInterval == 0 {
+		e.entries.sweep()
+	}
 	e.mu.Lock()
-	if entry, ok := e.entries[key]; ok {
+	if entry, ok := e.entries.load(key); ok {
 		e.mu.Unlock()
 		select {
 		case <-entry.ready:
@@ -105,23 +154,43 @@ func (e *Engine) ensure(ctx context.Context, repo, sha string, section []*diff.F
 		}
 	}
 	entry := &indexEntry{ready: make(chan struct{})}
-	e.entries[key] = entry
+	e.entries.store(key, entry)
 	e.mu.Unlock()
 
-	ix, stats, err := e.build(ctx, repo, sha, changedDirs(section))
-	entry.ix, entry.stats, entry.err = ix, stats, err
-	close(entry.ready)
+	e.buildEntry(ctx, key, entry, repo, sha, section)
+	return entry.ix, entry.stats, entry.err
+}
 
-	if err != nil {
-		e.mu.Lock()
-		delete(e.entries, key)
-		e.mu.Unlock()
-	}
-	return ix, stats, err
+// buildEntry fills entry and publishes it. The ready channel is closed exactly
+// once, even when the build panics, so a failed build can never leave every
+// later ensure for the same repo@sha blocked until its own context expires.
+func (e *Engine) buildEntry(ctx context.Context, key string, entry *indexEntry, repo, sha string, section []*diff.File) {
+	defer func() {
+		if r := recover(); r != nil {
+			entry.ix, entry.stats = nil, Stats{}
+			entry.err = fmt.Errorf("context: index build panicked: %v", r)
+			e.log.Error("context: index build panicked", "repo", repo, "sha", sha, "panic", r)
+		}
+		close(entry.ready)
+		// Account for the retained size before eviction runs: the entry now
+		// counts toward both the entry cap and the byte budget.
+		e.entries.finish(key, entry, entry.ix.RetainedBytes())
+		if entry.err != nil {
+			// Only remove this build's entry; a newer one for the same key may
+			// have replaced it while the build ran.
+			e.entries.deleteIf(key, entry)
+		}
+	}()
+	entry.ix, entry.stats, entry.err = e.build(ctx, repo, sha, changedDirs(section))
 }
 
 func (e *Engine) build(ctx context.Context, repo, sha string, changed []string) (*Index, Stats, error) {
-	dir := e.repoDir(repo, sha)
+	// The SHA is attacker-influenced (it comes from the pull request), so it is
+	// validated before it is ever joined into a filesystem path.
+	dir, err := e.repoDir(repo, sha)
+	if err != nil {
+		return nil, Stats{}, err
+	}
 	stats := Stats{}
 
 	if ok, _ := e.cached(dir); ok {
@@ -132,7 +201,9 @@ func (e *Engine) build(ctx context.Context, repo, sha string, changed []string) 
 			return ix, bs, nil
 		}
 		// A corrupt cache must not poison every later review.
-		_ = os.RemoveAll(dir)
+		if err := e.removeRepoDir(dir); err != nil {
+			e.log.Warn("context: refusing to clear cached repo", "dir", dir, "err", err)
+		}
 	}
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -155,6 +226,9 @@ func (e *Engine) build(ctx context.Context, repo, sha string, changed []string) 
 	}
 
 	var fetchErr error
+	// partialFetch records that some files could not be fetched, so an empty
+	// result still yields a partial index instead of failing the review.
+	partialFetch := false
 	switch strategy {
 	case "tarball":
 		fetchErr = fetchTarball(ctx, e.source, repo, sha, dir, e.opts)
@@ -168,10 +242,19 @@ func (e *Engine) build(ctx context.Context, repo, sha string, changed []string) 
 	if fetchErr != nil {
 		e.log.Warn("context fetch failed; trying GitHub tree API",
 			"repo", repo, "sha", sha, "strategy", strategy, "err", fetchErr)
-		if err := fetchAPI(ctx, e.source, repo, sha, dir, changed, e.opts); err != nil {
+		err := fetchAPI(ctx, e.source, repo, sha, dir, changed, e.opts)
+		switch {
+		case err == nil:
+			strategy = "api"
+		case isPartialFetch(err):
+			// Keep the files that did arrive; a partial index beats no index.
+			e.log.Warn("context: some files could not be fetched; indexing the rest",
+				"repo", repo, "sha", sha, "err", err)
+			partialFetch = true
+			strategy = "api"
+		default:
 			return nil, stats, fmt.Errorf("%s: %w; api: %v", strategy, fetchErr, err)
 		}
-		strategy = "api"
 	}
 
 	if err := writeManifest(dir, manifest{
@@ -185,6 +268,16 @@ func (e *Engine) build(ctx context.Context, repo, sha string, changed []string) 
 		return nil, stats, err
 	}
 	if len(files) == 0 {
+		if partialFetch {
+			// The fetch was only partially successful and nothing landed on
+			// disk, e.g. the very first file exceeded a size limit. Return an
+			// empty partial index: the review proceeds without context instead
+			// of failing on a repository the API refused to hand over.
+			ix, bs := (&Builder{Cache: e.cache, Opts: e.opts, Log: e.log}).
+				Build(ctx, repo, sha, nil, strategy)
+			ix.Partial = true
+			return ix, bs, nil
+		}
 		return nil, stats, errors.New("context: repository produced no indexable files")
 	}
 	ix, bs := (&Builder{Cache: e.cache, Opts: e.opts, Log: e.log}).
@@ -193,10 +286,97 @@ func (e *Engine) build(ctx context.Context, repo, sha string, changed []string) 
 	return ix, bs, nil
 }
 
-func (e *Engine) repoDir(repo, sha string) string {
+// cacheRoot is the directory every fetched repository lives under. Nothing
+// outside it may be created or deleted by the engine.
+func (e *Engine) cacheRoot() string {
+	return filepath.Clean(filepath.Join(e.opts.CacheDir, "repos"))
+}
+
+// repoDir returns the on-disk directory for repo@sha. It fails closed when the
+// ref is not a plausible SHA or branch name, or when the joined path escapes
+// the cache root.
+func (e *Engine) repoDir(repo, sha string) (string, error) {
+	if err := validateRef(sha); err != nil {
+		return "", err
+	}
+	root := e.cacheRoot()
+	dir := filepath.Join(root, safeRepoName(repo), sha)
+	if !within(root, dir) {
+		return "", fmt.Errorf("context: repo path %q escapes cache root", dir)
+	}
+	return dir, nil
+}
+
+// removeRepoDir deletes a repository directory, but only when it resolves
+// inside the cache root.
+func (e *Engine) removeRepoDir(dir string) error {
+	root := e.cacheRoot()
+	target := filepath.Clean(dir)
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return fmt.Errorf("context: cannot resolve %q against cache root: %w", dir, err)
+	}
+	if rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("context: refusing to remove %q outside cache root %q", target, root)
+	}
+	return os.RemoveAll(target)
+}
+
+var (
+	// hexRef matches a full or abbreviated commit SHA.
+	hexRef = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+	// namedRef matches a branch, tag, or "owner/repo" style ref. Anything
+	// outside this alphabet (spaces, "=", ":", globs) is rejected.
+	namedRef = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+)
+
+// validateRef accepts only a hex commit SHA or a conservative branch/tag name.
+// It is applied to every ref before the ref reaches a filesystem path or a git
+// command line.
+func validateRef(ref string) error {
+	if ref == "" {
+		return errors.New("context: empty git ref")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("context: refusing git ref %q: must not start with '-'", ref)
+	}
+	if len(ref) > 255 {
+		return fmt.Errorf("context: refusing git ref of length %d", len(ref))
+	}
+	if strings.Contains(ref, "..") {
+		return fmt.Errorf("context: refusing git ref %q: contains '..'", ref)
+	}
+	if strings.ContainsAny(ref, "\\\x00\n\r\t") {
+		return fmt.Errorf("context: refusing git ref %q: invalid character", ref)
+	}
+	if hexRef.MatchString(ref) {
+		return nil
+	}
+	if !namedRef.MatchString(ref) {
+		return fmt.Errorf("context: refusing git ref %q: invalid characters", ref)
+	}
+	if strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") {
+		return fmt.Errorf("context: refusing git ref %q: invalid path shape", ref)
+	}
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("context: refusing git ref %q: invalid path segment", ref)
+		}
+	}
+	return nil
+}
+
+// safeRepoName flattens "owner/repo" into a single path element.
+func safeRepoName(repo string) string {
+	repo = strings.ReplaceAll(repo, "\\", "/")
 	repo = strings.ReplaceAll(repo, "/", "__")
 	repo = strings.ReplaceAll(repo, "..", "_")
-	return filepath.Join(e.opts.CacheDir, "repos", repo, sha)
+	repo = strings.TrimPrefix(repo, ".")
+	if repo == "" {
+		return "unknown"
+	}
+	return repo
 }
 
 func (e *Engine) cached(dir string) (bool, error) {

@@ -1,6 +1,7 @@
 package repocontext
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,13 +9,27 @@ import (
 	"strings"
 )
 
+// goCancelEvery is how many AST nodes parseGo walks between cancellation
+// checks. The standard parser has no cancellation hook, so the walk is the
+// earliest point where a cancelled context can stop the work.
+const goCancelEvery = 512
+
 // parseGo is the fast path: the standard library parser indexes thousands of
 // Go files per second and gives exact declarations, signatures, receivers, and
 // identifier uses without a type checker.
-func parseGo(path string, src []byte) (*FileSymbols, error) {
+func parseGo(ctx context.Context, path string, src []byte) (*FileSymbols, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -105,10 +120,17 @@ func parseGo(path string, src []byte) (*FileSymbols, error) {
 	}
 
 	seen := map[[2]int]bool{}
+	cancelled := false
+	visited := 0
 	ast.Inspect(f, func(n ast.Node) bool {
 		id, ok := n.(*ast.Ident)
 		if !ok || id.Name == "" || id.Name == "_" || defPos[id.Pos()] {
 			return true
+		}
+		visited++
+		if visited%goCancelEvery == 0 && ctx.Err() != nil {
+			cancelled = true
+			return false
 		}
 		pos := fset.Position(id.Pos())
 		key := [2]int{pos.Line, int(id.Pos())}
@@ -119,6 +141,9 @@ func parseGo(path string, src []byte) (*FileSymbols, error) {
 		out.Refs = append(out.Refs, Ref{Name: id.Name, Line: pos.Line, Kind: "identifier"})
 		return true
 	})
+	if cancelled {
+		return nil, ctx.Err()
+	}
 
 	return out, nil
 }
