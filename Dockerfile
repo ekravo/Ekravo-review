@@ -22,7 +22,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
 # The runtime user has a fixed UID/GID (10001) so a host bind mount can be
 # chowned to it: `sudo chown -R 10001:10001 ./data`. The default compose file
 # uses a named volume instead, which inherits this ownership automatically.
-FROM alpine:3.22
+FROM alpine:3.24
 
 # OCI labels: GHCR uses org.opencontainers.image.source to link the package to
 # the repository, and the licence label so the package page shows MIT.
