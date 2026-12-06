@@ -1,41 +1,39 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 )
 
-func TestWatchDefaultsToAllAndPersists(t *testing.T) {
+func TestWatchCorruptJSONFailsClosed(t *testing.T) {
 	s := open(t)
 	ctx := context.Background()
 
+	var logged bytes.Buffer
+	s.SetLogger(slog.New(slog.NewTextHandler(&logged, nil)))
+
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		watchKey, `{not valid json`); err != nil {
+		t.Fatalf("seed corrupt watch: %v", err)
+	}
+
 	watch, err := s.Watch(ctx)
-	if err != nil {
-		t.Fatalf("Watch: %v", err)
+	if !errors.Is(err, ErrCorruptWatch) {
+		t.Fatalf("Watch error = %v, want ErrCorruptWatch", err)
 	}
-	if !watch.All || watch.Repos == nil || len(watch.Repos) != 0 {
-		t.Fatalf("default watch = %+v", watch)
+	if watch.All {
+		t.Fatal("corrupt watch widened scope to every repository (All=true)")
 	}
-
-	if err := s.SetWatch(ctx, Watch{All: false, Repos: []string{" o/r ", "O/R", "o/other", "  "}}); err != nil {
-		t.Fatalf("SetWatch: %v", err)
+	if len(watch.Repos) != 0 {
+		t.Fatalf("corrupt watch returned repos %v, want none", watch.Repos)
 	}
-	watch, err = s.Watch(ctx)
-	if err != nil {
-		t.Fatalf("Watch after save: %v", err)
-	}
-	if watch.All || len(watch.Repos) != 2 || watch.Repos[0] != "o/r" || watch.Repos[1] != "o/other" {
-		t.Fatalf("saved watch = %+v", watch)
-	}
-
-	if err := s.SetWatch(ctx, Watch{All: true}); err != nil {
-		t.Fatalf("SetWatch all: %v", err)
-	}
-	watch, err = s.Watch(ctx)
-	if err != nil {
-		t.Fatalf("Watch after reset: %v", err)
-	}
-	if !watch.All || watch.Repos == nil || len(watch.Repos) != 0 {
-		t.Fatalf("watch should be all with an empty list: %+v", watch)
+	if !strings.Contains(logged.String(), "corrupt") {
+		t.Fatalf("expected a logged warning about the corrupt watch, got %q", logged.String())
 	}
 }

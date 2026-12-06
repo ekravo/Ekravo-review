@@ -1,0 +1,40 @@
+name: Feature request
+description: Propose a change in behaviour or a new capability.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can't you do today, or what is painful? Describe the situation, not the solution yet.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-behaviour
+    attributes:
+      label: Proposed behaviour
+      description: What should happen instead, and how would you use it?
+    validations:
+      required: true
+
+  - type: input
+    id: doc-section
+    attributes:
+      label: Documentation section affected
+      description: Which file or section would need to change (for example `docs/CONFIGURATION.md`, `docs/API.md`, or a README section).
+    validations:
+      required: false
+
+  - type: dropdown
+    id: adds-model-call
+    attributes:
+      label: Does this add a model call?
+      description: The project's stated constraint is no additional model calls for context. Say whether this proposal adds one, and why it is worth the cost.
+      options:
+        - "No"
+        - "Yes"
+        - Not sure
+    validations:
+      required: true

@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -16,24 +17,50 @@ import (
 )
 
 func main() {
+	// run owns every deferred cleanup (the app's worker pool, the store, the
+	// signal handler). main only chooses the exit code afterwards so a failure
+	// never skips cleanup.
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+// migrateStore is the part of *store.Store that -migrate uses. The opener is a
+// variable so tests can inject a failing or instrumented store without a real
+// database; production always opens the SQLite store.
+type migrateStore interface {
+	ImportLegacy(ctx context.Context, path string) (int, error)
+	Close() error
+}
+
+var openMigrateStore = func(path string) (migrateStore, error) { return store.Open(path) }
+
+// run parses args and executes one command. It never calls os.Exit, so every
+// defer still runs on an error path; main is the only place that chooses an
+// exit code.
+func run(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("ekravo-review", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	var (
-		showVersion = flag.Bool("version", false, "print version and exit")
-		check       = flag.Bool("check", false, "validate configuration and exit")
-		migrate     = flag.Bool("migrate", false, "import legacy .processed_prs.json and exit")
+		showVersion = fs.Bool("version", false, "print version and exit")
+		check       = fs.Bool("check", false, "validate configuration and exit")
+		migrate     = fs.Bool("migrate", false, "import legacy .processed_prs.json and exit")
 	)
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if *showVersion {
-		fmt.Printf("ekravo-review %s (commit %s, built %s)\n", version.Version, version.Commit, version.Date)
-		return
+		fmt.Fprintf(stdout, "ekravo-review %s (commit %s, built %s)\n", version.Version, version.Commit, version.Date)
+		return nil
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "config error:", err)
-		os.Exit(1)
+		return fmt.Errorf("config error: %w", err)
 	}
-	logger := newLogger(cfg.Log)
+	logger := newLogger(cfg.Log, stdout)
 
 	if *check {
 		logger.Info("configuration valid",
@@ -41,30 +68,30 @@ func main() {
 			"models", cfg.LLM.Models,
 			"mode", mode(cfg),
 			"database", cfg.Store.Path)
-		return
+		return nil
 	}
 
 	if *migrate {
-		st, err := store.Open(cfg.Store.Path)
+		st, err := openMigrateStore(cfg.Store.Path)
 		if err != nil {
 			logger.Error("open database", "err", err)
-			os.Exit(1)
+			return err
 		}
 		defer st.Close()
 
 		n, err := st.ImportLegacy(context.Background(), cfg.Store.LegacyStateFile)
 		if err != nil {
 			logger.Error("import legacy state", "err", err)
-			os.Exit(1)
+			return err
 		}
 		logger.Info("legacy state imported", "records", n, "source", cfg.Store.LegacyStateFile)
-		return
+		return nil
 	}
 
 	a, err := app.New(cfg, logger)
 	if err != nil {
 		logger.Error("initialise", "err", err)
-		os.Exit(1)
+		return err
 	}
 	defer a.Close()
 
@@ -80,9 +107,10 @@ func main() {
 
 	if err := a.Run(ctx); err != nil {
 		logger.Error("fatal", "err", err)
-		os.Exit(1)
+		return err
 	}
 	logger.Info("stopped")
+	return nil
 }
 
 func mode(cfg *config.Config) string {
@@ -92,7 +120,7 @@ func mode(cfg *config.Config) string {
 	return "polling"
 }
 
-func newLogger(c config.Log) *slog.Logger {
+func newLogger(c config.Log, out io.Writer) *slog.Logger {
 	level := slog.LevelInfo
 	switch c.Level {
 	case "DEBUG":
@@ -104,7 +132,7 @@ func newLogger(c config.Log) *slog.Logger {
 	}
 	opts := &slog.HandlerOptions{Level: level}
 	if c.Format == "json" {
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+		return slog.New(slog.NewJSONHandler(out, opts))
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, opts))
+	return slog.New(slog.NewTextHandler(out, opts))
 }

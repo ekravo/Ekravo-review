@@ -20,12 +20,30 @@ type Learning struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// ensureLearnings lazily creates the learnings table. A failed initialisation
+// is retried on the next call so a transient error (locked DB, schema race
+// during Open) does not permanently disable the schema for the lifetime of the
+// process.
 func (s *Store) ensureLearnings(ctx context.Context) error {
-	s.learnOnce.Do(func() { s.learnErr = s.initLearnings(ctx) })
-	return s.learnErr
+	s.learnMu.Lock()
+	defer s.learnMu.Unlock()
+	if s.learnReady {
+		return nil
+	}
+	if err := s.initLearnings(ctx); err != nil {
+		s.learnErr = err
+		return err
+	}
+	s.learnReady = true
+	s.learnErr = nil
+	return nil
 }
 
 func (s *Store) initLearnings(ctx context.Context) error {
+	// The unique index enforces the dedupe rule at the storage layer so two
+	// concurrent AddLearning calls cannot both insert the same rule. Older
+	// databases may already contain duplicates, so collapse them before the
+	// index is created (otherwise index creation fails).
 	_, err := s.db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS learnings (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,12 +56,17 @@ CREATE TABLE IF NOT EXISTS learnings (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_learnings_repo ON learnings(repo, enabled);
+DELETE FROM learnings
+WHERE id NOT IN (SELECT MIN(id) FROM learnings GROUP BY repo, path_glob, text);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_learnings_unique ON learnings(repo, path_glob, text);
 `)
 	return err
 }
 
 // AddLearning stores one instruction. Text is bounded and single-line so it
-// cannot smuggle a large prompt fragment into every future review.
+// cannot smuggle a large prompt fragment into every future review. If a rule
+// with the same (repo, path_glob, text) already exists the existing row is
+// returned unchanged instead of accumulating a duplicate.
 func (s *Store) AddLearning(ctx context.Context, repo, pathGlob, text, source string) (int64, error) {
 	if err := s.ensureLearnings(ctx); err != nil {
 		return 0, err
@@ -61,14 +84,24 @@ func (s *Store) AddLearning(ctx context.Context, repo, pathGlob, text, source st
 	if source == "" {
 		source = "chat"
 	}
-	res, err := s.db.ExecContext(ctx, `
-INSERT INTO learnings (repo, path_glob, text, source, enabled, created_at)
+
+	// INSERT OR IGNORE plus a unique index makes the dedupe atomic: a
+	// concurrent writer either inserts the row or blocks and then ignores, and
+	// the follow-up SELECT always resolves to the single surviving row.
+	if _, err := s.db.ExecContext(ctx, `
+INSERT OR IGNORE INTO learnings (repo, path_glob, text, source, enabled, created_at)
 VALUES (?, ?, ?, ?, 1, ?)`,
-		repo, pathGlob, text, source, time.Now().UTC().Format(time.RFC3339))
-	if err != nil {
+		repo, pathGlob, text, source, time.Now().UTC().Format(time.RFC3339)); err != nil {
 		return 0, fmt.Errorf("add learning: %w", err)
 	}
-	return res.LastInsertId()
+
+	var id int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM learnings WHERE repo = ? AND path_glob = ? AND text = ? LIMIT 1`,
+		repo, pathGlob, text).Scan(&id); err != nil {
+		return 0, fmt.Errorf("add learning: %w", err)
+	}
+	return id, nil
 }
 
 // ListLearnings returns a repository's learnings, newest first.
@@ -217,18 +250,66 @@ func matchesAnyGlob(glob string, paths []string) bool {
 	}
 	for _, p := range paths {
 		p = strings.ReplaceAll(p, "\\", "/")
-		if ok, _ := path.Match(glob, p); ok {
+		if matchGlob(glob, p) {
 			return true
 		}
-		if ok, _ := path.Match(glob, path.Base(p)); ok {
+		if matchGlob(glob, path.Base(p)) {
 			return true
-		}
-		if strings.HasSuffix(glob, "/**") {
-			prefix := strings.TrimSuffix(glob, "/**")
-			if p == prefix || strings.HasPrefix(p, prefix+"/") {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+// matchGlob returns true when path matches glob. It supports the "**" wildcard
+// in addition to the "*" and "?" wildcards handled by path.Match. "**" matches
+// zero or more path components, so it works as a directory-recursion marker on
+// its own ("**"), as a leading anchor ("**/README.md"), as a trailing anchor
+// ("internal/**") and as both ("**/internal/**").
+func matchGlob(glob, p string) bool {
+	if glob == "" {
+		return p == ""
+	}
+	if glob == "**" {
+		return true
+	}
+	if !strings.Contains(glob, "**") {
+		ok, _ := path.Match(glob, p)
+		return ok
+	}
+	globParts := strings.Split(glob, "/")
+	pathParts := strings.Split(p, "/")
+	return matchGlobSegments(globParts, pathParts)
+}
+
+// matchGlobSegments matches globParts against pathParts segment by segment,
+// treating "**" as "zero or more path components". The recursive structure is
+// what allows multiple "**" wildcards to coexist in a single pattern.
+func matchGlobSegments(glob, pathParts []string) bool {
+	g, pa := 0, 0
+	for g < len(glob) && pa < len(pathParts) {
+		if glob[g] == "**" {
+			for g < len(glob) && glob[g] == "**" {
+				g++
+			}
+			if g == len(glob) {
+				return true
+			}
+			for ; pa <= len(pathParts); pa++ {
+				if matchGlobSegments(glob[g:], pathParts[pa:]) {
+					return true
+				}
+			}
+			return false
+		}
+		ok, _ := path.Match(glob[g], pathParts[pa])
+		if !ok {
+			return false
+		}
+		g++
+		pa++
+	}
+	for g < len(glob) && glob[g] == "**" {
+		g++
+	}
+	return g == len(glob) && pa == len(pathParts)
 }

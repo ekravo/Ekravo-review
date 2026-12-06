@@ -65,6 +65,13 @@ func ParseFilePatch(path, status, patch string) (*File, error) {
 	}
 
 	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
+	// A final newline in the patch produces phantom empty elements after
+	// splitting; strip every trailing one so the file terminator is never
+	// mistaken for a blank context line. Only an interior empty line is
+	// treated as context below.
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
 	cur := -1
 	oldNo, newNo := 0, 0
 
@@ -90,50 +97,64 @@ func ParseFilePatch(path, status, patch string) (*File, error) {
 			continue
 		}
 
-		switch {
-		case strings.HasPrefix(raw, "diff --git "):
-			cur = -1
-			if fields := strings.Fields(raw); len(fields) == 4 {
-				if f.OldPath == "" {
-					f.OldPath = cleanPath(fields[2])
+		// File-level metadata only matters between hunks. Inside a hunk,
+		// `--- ` and `+++ ` are removed/added lines whose content happens to
+		// start with "-- "/"++ " and must be parsed as content.
+		if cur < 0 {
+			switch {
+			case strings.HasPrefix(raw, "diff --git "):
+				if fields := strings.Fields(raw); len(fields) == 4 {
+					if f.OldPath == "" {
+						f.OldPath = cleanPath(fields[2])
+					}
+					if f.Path == "" {
+						f.Path = cleanPath(fields[3])
+					}
 				}
-				if f.Path == "" {
-					f.Path = cleanPath(fields[3])
+				continue
+			case strings.HasPrefix(raw, "--- "):
+				if p := cleanPath(strings.TrimPrefix(raw, "--- ")); p != "" && f.OldPath == "" {
+					f.OldPath = p
 				}
+				continue
+			case strings.HasPrefix(raw, "+++ "):
+				if p := cleanPath(strings.TrimPrefix(raw, "+++ ")); p != "" && f.Path == "" {
+					f.Path = p
+				}
+				continue
+			case strings.HasPrefix(raw, "new file mode"):
+				f.Status = "added"
+				continue
+			case strings.HasPrefix(raw, "deleted file mode"):
+				f.Status = "removed"
+				continue
+			case strings.HasPrefix(raw, "rename from "):
+				f.OldPath = strings.TrimSpace(strings.TrimPrefix(raw, "rename from "))
+				f.Status = "renamed"
+				continue
+			case strings.HasPrefix(raw, "rename to "):
+				f.Path = strings.TrimSpace(strings.TrimPrefix(raw, "rename to "))
+				f.Status = "renamed"
+				continue
+			case strings.HasPrefix(raw, "Binary files"), strings.HasPrefix(raw, "GIT binary patch"):
+				f.Binary = true
+				continue
 			}
-			continue
-		case strings.HasPrefix(raw, "--- "):
-			cur = -1
-			if p := cleanPath(strings.TrimPrefix(raw, "--- ")); p != "" && f.OldPath == "" {
-				f.OldPath = p
-			}
-			continue
-		case strings.HasPrefix(raw, "+++ "):
-			cur = -1
-			if p := cleanPath(strings.TrimPrefix(raw, "+++ ")); p != "" && f.Path == "" {
-				f.Path = p
-			}
-			continue
-		case strings.HasPrefix(raw, "new file mode"):
-			f.Status = "added"
-			continue
-		case strings.HasPrefix(raw, "deleted file mode"):
-			f.Status = "removed"
-			continue
-		case strings.HasPrefix(raw, "rename from "):
-			f.OldPath = strings.TrimSpace(strings.TrimPrefix(raw, "rename from "))
-			f.Status = "renamed"
-			continue
-		case strings.HasPrefix(raw, "rename to "):
-			f.Path = strings.TrimSpace(strings.TrimPrefix(raw, "rename to "))
-			f.Status = "renamed"
-			continue
-		case strings.HasPrefix(raw, "Binary files"), strings.HasPrefix(raw, "GIT binary patch"):
-			f.Binary = true
-			continue
 		}
 
-		if cur < 0 || raw == "" {
+		if cur < 0 {
+			continue
+		}
+		if raw == "" {
+			// Blank lines inside a hunk are context lines with empty content.
+			// They still advance both old and new line numbers, matching the
+			// behaviour of git's diff parser.
+			ln := Line{Kind: Context, Content: ""}
+			ln.OldNumber = oldNo
+			ln.NewNumber = newNo
+			oldNo++
+			newNo++
+			f.Hunks[cur].Lines = append(f.Hunks[cur].Lines, ln)
 			continue
 		}
 
@@ -214,30 +235,41 @@ func (f *File) ChangedLine(n int) (Line, bool) {
 	return Line{}, false
 }
 
-// AnchorLine maps an arbitrary new-file line to the nearest added line inside
-// the same hunk. It reports false when the line is not part of any hunk.
+// AnchorLine maps an arbitrary line number to the nearest anchor line inside
+// the same hunk. The result is always a valid new-file line, because callers
+// post it as a RIGHT-side review comment: the nearest added line when the hunk
+// adds anything, otherwise the nearest surviving context line. A deletion-only
+// hunk with no context line (for example deleting the last line of a file) has
+// no new-file line to anchor to, so it reports false and the finding stays in
+// the summary only. It also reports false when the line is not part of any
+// hunk.
 func (f *File) AnchorLine(n int) (int, bool) {
 	for _, h := range f.Hunks {
-		var candidates []int
+		var added, context []int
 		for _, l := range h.Lines {
-			if l.Kind == Added {
-				candidates = append(candidates, l.NewNumber)
+			switch l.Kind {
+			case Added:
+				added = append(added, l.NewNumber)
+			case Context:
+				context = append(context, l.NewNumber)
 			}
+		}
+		candidates := added
+		if len(candidates) == 0 {
+			// Deletion-only hunk: a finding on a removed line resolves to the
+			// nearest line that still exists in the new file.
+			candidates = context
 		}
 		if len(candidates) == 0 {
 			continue
 		}
-		lo, hi := h.NewStart, h.NewStart+h.NewCount
-		for _, l := range h.Lines {
-			if l.Kind != Removed {
-				if l.NewNumber < lo {
-					lo = l.NewNumber
-				}
-				if l.NewNumber > hi {
-					hi = l.NewNumber
-				}
-			}
-		}
+
+		// The model may name an old-file line (a removed line) or a new-file
+		// line, so accept both spans of the hunk and pick the nearest new-file
+		// anchor. Old and new numbers diverge after a deletion, which is why
+		// the old span alone cannot be used as the anchor.
+		lo := min(h.OldStart, h.NewStart)
+		hi := max(h.OldStart+h.OldCount, h.NewStart+h.NewCount)
 		if n < lo || n > hi {
 			continue
 		}
@@ -282,7 +314,10 @@ func ChunkFiles(files []*File, maxChars int) []Chunk {
 	return chunks
 }
 
-// ChunkFile splits one file's hunks into budget-sized chunks.
+// ChunkFile splits one file's hunks into budget-sized chunks. Any chunk that
+// contains a continuation of a hunk that was cut by the budget is marked
+// Truncated so callers know the diff was sliced and earlier context lives in a
+// preceding chunk.
 func ChunkFile(f *File, maxChars int) []Chunk {
 	if f == nil || len(f.Hunks) == 0 {
 		return nil
@@ -293,7 +328,8 @@ func ChunkFile(f *File, maxChars int) []Chunk {
 	var chunks []Chunk
 	cur := Chunk{File: f}
 	for _, h := range f.Hunks {
-		for _, part := range splitHunk(h, maxChars) {
+		parts := splitHunk(h, maxChars)
+		for i, part := range parts {
 			size := hunkSize(part)
 			if cur.Chars > 0 && cur.Chars+size > maxChars {
 				chunks = append(chunks, cur)
@@ -301,6 +337,11 @@ func ChunkFile(f *File, maxChars int) []Chunk {
 			}
 			cur.Hunks = append(cur.Hunks, part)
 			cur.Chars += size
+			// i > 0 means splitHunk cut the hunk and this part is a
+			// continuation; the chunk therefore cannot see the full hunk.
+			if i > 0 {
+				cur.Truncated = true
+			}
 		}
 	}
 	if len(cur.Hunks) > 0 {

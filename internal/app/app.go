@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	pathpkg "path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ekravo/Ekravo-review/v2/internal/config"
 	"github.com/ekravo/Ekravo-review/v2/internal/diff"
@@ -35,6 +37,9 @@ const (
 	// Small models truncate long JSON responses, so keep each section well
 	// below the provider's character budget.
 	maxSectionChars = 20_000
+	// shutdownGrace bounds how long shutdown waits for in-flight work so a
+	// slow review cannot hang process exit.
+	shutdownGrace = 15 * time.Second
 )
 
 type cachedConfig struct {
@@ -55,6 +60,17 @@ type App struct {
 	metrics  *server.Metrics
 
 	configs sync.Map
+
+	// bg tracks background tasks (the initial PR-state reconciliation) so Close
+	// and Run cannot release the store while they are still issuing queries.
+	bg sync.WaitGroup
+	// grace overrides shutdownGrace in tests so the incomplete-drain path is
+	// exercised without waiting the production timeout.
+	grace time.Duration
+	// reconcileFn overrides the PR-state reconciliation Run launches in the
+	// background. Tests use it to hold the tracked goroutine open across
+	// shutdown and prove Run waits for it.
+	reconcileFn func(ctx context.Context)
 }
 
 // New constructs the app and its clients.
@@ -99,18 +115,93 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 	}, nil
 }
 
-// Close releases resources.
+// Close releases resources. The worker pool is drained first so no job can
+// touch the store after it closes; Close is safe to call after Run.
+//
+// When the bounded drain does not complete, the store and the context cache are
+// deliberately left open and the failure is returned: closing them under a live
+// job produces "database is closed" failures and, because SaveReview fails
+// after CreateReview succeeded, duplicate reviews on the next webhook. The next
+// Close (or process exit) retries the drain.
 func (a *App) Close() error {
+	a.waitBackground()
+	if err := a.shutdownPool(); err != nil {
+		a.log.Error("worker pool did not drain; leaving the store and context cache open", "err", err)
+		return err
+	}
 	if a.context != nil {
 		_ = a.context.Close()
 	}
+	if a.st == nil {
+		return nil
+	}
 	return a.st.Close()
-} // Run serves webhooks or polls, depending on configuration, until ctx ends.
+}
+
+// shutdownGracePeriod is how long shutdown waits for in-flight work.
+func (a *App) shutdownGracePeriod() time.Duration {
+	if a.grace > 0 {
+		return a.grace
+	}
+	return shutdownGrace
+}
+
+// shutdownPool stops the review workers with a bounded wait. Run defers it so
+// every exit path (including a fatal HTTP error) stops the pool instead of
+// leaking goroutines. It reports whether the drain completed.
+func (a *App) shutdownPool() error {
+	if a.pool == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), a.shutdownGracePeriod())
+	defer cancel()
+	return a.pool.Shutdown(ctx)
+}
+
+// waitBackground waits for the tracked background tasks to finish, bounded by
+// the shutdown grace so a slow API call cannot hang process exit.
+func (a *App) waitBackground() {
+	done := make(chan struct{})
+	go func() {
+		a.bg.Wait()
+		close(done)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), a.shutdownGracePeriod())
+	defer cancel()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		a.log.Warn("background task did not finish before shutdown", "err", ctx.Err())
+	}
+}
+
+// Run serves webhooks or polls, depending on configuration, until ctx ends.
 // The HTTP surface always runs so the dashboard, health checks, and metrics are
 // available in polling mode too.
 func (a *App) Run(ctx context.Context) error {
 	a.pool.Start(ctx)
-	go a.reconcilePRStates(ctx)
+	defer func() {
+		if err := a.shutdownPool(); err != nil {
+			a.log.Error("worker pool did not drain before exit", "err", err)
+		}
+	}()
+
+	// The reconciliation goroutine is tracked so it cannot outlive Run and query
+	// the store after Close released it. Deferred waits run in reverse order:
+	// the HTTP surface stops first, then the background task is cancelled and
+	// waited for, and only then does the pool drain.
+	defer a.waitBackground()
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer bgCancel()
+	a.bg.Add(1)
+	go func() {
+		defer a.bg.Done()
+		reconcile := a.reconcileFn
+		if reconcile == nil {
+			reconcile = a.reconcilePRStates
+		}
+		reconcile(bgCtx)
+	}()
 
 	srv := server.New(a.cfg, a.log, a.metrics, server.Handlers{
 		OnPullRequest: func(ctx context.Context, repo string, number int, _ string, _ bool) error {
@@ -133,12 +224,8 @@ func (a *App) Run(ctx context.Context) error {
 			}
 			return a.st.SetPRState(ctx, repo, number, state)
 		},
-		OnCommand: func(ctx context.Context, repo string, number int, command string) error {
-			if !a.watching(ctx, repo) {
-				a.log.Debug("ignoring command from unwatched repository", "repo", repo, "pr", number)
-				return nil
-			}
-			if err := a.enqueueCommand(repo, number, command); err != nil {
+		OnCommand: func(ctx context.Context, repo string, number int, command string, sender server.CommandSender) error {
+			if err := a.handleCommand(ctx, repo, number, command, sender); err != nil {
 				return server.ErrQueueFull
 			}
 			return nil
@@ -150,50 +237,62 @@ func (a *App) Run(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Start() }()
+	// Stop accepting new work before the pool drains. Deferred so an early
+	// return still shuts the HTTP surface down.
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
 
 	if a.cfg.WebhookMode() {
 		select {
 		case <-ctx.Done():
 		case err := <-errCh:
-			if err != nil {
-				return err
-			}
+			return err
 		}
-	} else {
-		p := poller.New(a.cfg, a.gh, a.log,
-			func(_ context.Context, repo string, number int, _ string) { a.enqueuePR(repo, number, false) },
-			func(_ context.Context, repo string, number int, command string) {
-				a.enqueueCommand(repo, number, command)
-			},
-		)
-		p.SetWatch(func(ctx context.Context) (bool, []string, error) {
-			watch, err := a.st.Watch(ctx)
-			if err != nil {
-				return false, nil, err
-			}
-			return watch.All, watch.Repos, nil
-		})
-		done := make(chan struct{})
-		go func() {
-			p.Run(ctx)
-			close(done)
-		}()
-
-		select {
-		case <-done:
-		case err := <-errCh:
-			// A busy port must not stop reviews; log it and keep polling.
-			if err != nil {
-				a.log.Error("http surface stopped; dashboard and metrics are unavailable", "err", err)
-			}
-			<-done
-		}
+		return nil
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
-	a.pool.Shutdown(shutdownCtx)
+	p := poller.New(a.cfg, a.gh, a.log,
+		func(_ context.Context, repo string, number int, _ string) { a.enqueuePR(repo, number, false) },
+		func(ctx context.Context, repo string, number int, command string, sender poller.Sender) {
+			if err := a.handleCommand(ctx, repo, number, command, server.CommandSender{
+				Login:             sender.Login,
+				AuthorAssociation: sender.AuthorAssociation,
+				IsBot:             sender.IsBot,
+			}); err != nil {
+				a.log.Warn("command could not be queued", "key", fmt.Sprintf("%s#%d#%s", repo, number, command), "err", err)
+			}
+		},
+	)
+	p.SetWatch(func(ctx context.Context) (bool, []string, error) {
+		watch, err := a.st.Watch(ctx)
+		if err != nil {
+			return false, nil, err
+		}
+		return watch.All, watch.Repos, nil
+	})
+	// Persist the comment watermark so a restart does not replay old
+	// commands. The path is loaded here, before Run, because SetWatermarkFile
+	// restores the previous state immediately.
+	p.SetWatermarkFile(a.watermarkPath())
+	done := make(chan struct{})
+	go func() {
+		p.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case err := <-errCh:
+		// A busy port must not stop reviews; log it and keep polling.
+		if err != nil {
+			a.log.Error("http surface stopped; dashboard and metrics are unavailable", "err", err)
+		}
+		<-done
+	}
+
 	return nil
 }
 
@@ -235,11 +334,19 @@ func (a *App) reconcilePRStates(ctx context.Context) {
 // Metrics exposes counters (used by tests and operators).
 func (a *App) Metrics() *server.Metrics { return a.metrics }
 
-// watching reports whether a repository is in the dashboard watch list. An
-// unreadable setting fails open so a storage hiccup cannot stop reviews.
+// watching reports whether a repository is in the dashboard watch list. A
+// transient store error fails open so a storage hiccup cannot stop reviews, but
+// a corrupt watch row fails closed: store.Watch deliberately returns
+// ErrCorruptWatch with All=false so a bad settings write can never widen the
+// bot's scope to every repository.
 func (a *App) watching(ctx context.Context, repo string) bool {
 	watch, err := a.st.Watch(ctx)
 	if err != nil {
+		if errors.Is(err, store.ErrCorruptWatch) {
+			a.log.Error("watch list is corrupt; refusing to act on any repository",
+				"repo", repo, "err", err)
+			return false
+		}
 		a.log.Warn("could not read watch list; allowing review", "repo", repo, "err", err)
 		return true
 	}
@@ -270,7 +377,7 @@ func (a *App) enqueuePR(repo string, number int, force bool) error {
 	return err
 }
 
-func (a *App) enqueueCommand(repo string, number int, command string) error {
+func (a *App) enqueueCommand(ctx context.Context, repo string, number int, command string) error {
 	// review/recheck run the same ReviewPR path as webhook deliveries, so they
 	// must share the PR's queue key: two concurrent reviews of one PR race on
 	// deletePrevious and the stored review row.
@@ -281,7 +388,12 @@ func (a *App) enqueueCommand(repo string, number int, command string) error {
 			return a.enqueuePR(repo, number, true)
 		}
 	}
-	err := a.pool.SubmitOrJoin(key, func(ctx context.Context) {
+	// Commands are not coalescible: learn/forget mutate the store and
+	// explain/summarize post a reply, so collapsing a duplicate into the latest
+	// job silently loses work the user asked for. SubmitUnique rejects a
+	// duplicate while the same command is queued or running, and the user is
+	// told to retry instead of the command vanishing.
+	err := a.pool.SubmitUnique(key, func(ctx context.Context) {
 		jobCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 		defer cancel()
 		if err := a.HandleCommand(jobCtx, repo, number, command); err != nil {
@@ -289,10 +401,117 @@ func (a *App) enqueueCommand(repo string, number int, command string) error {
 			a.log.Error("command failed", "repo", repo, "pr", number, "command", command, "err", err)
 		}
 	})
-	if err != nil {
+	switch {
+	case errors.Is(err, queue.ErrBusy):
+		a.log.Info("command already queued or running; asking the user to retry",
+			"repo", repo, "pr", number, "command", command)
+		if replyErr := a.commandReply(ctx, repo, number, busyMessage(a.cfg.Bot.Handle)); replyErr != nil {
+			a.log.Warn("could not post busy reply", "repo", repo, "pr", number, "err", replyErr)
+		}
+		return nil
+	case err != nil:
 		a.log.Warn("command could not be queued", "key", key, "err", err)
+		return err
 	}
-	return err
+	return nil
+}
+
+// handleCommand is the single entry point for @handle commands. The webhook
+// and the poller both funnel through it so no transport can enqueue a
+// privileged command without passing authorization.
+func (a *App) handleCommand(ctx context.Context, repo string, number int, command string, sender server.CommandSender) error {
+	if !a.watching(ctx, repo) {
+		a.log.Debug("ignoring command from unwatched repository", "repo", repo, "pr", number)
+		return nil
+	}
+	// Bot-authored comments are never authorized. Reject them explicitly rather
+	// than treating them as trusted, so a future caller cannot reintroduce an
+	// authorization bypass by forgetting to filter bots. No reply is posted: a
+	// reply to a bot risks a bot-to-bot comment loop.
+	if sender.IsBot {
+		a.log.Info("command rejected: bot-authored comment",
+			"repo", repo, "pr", number, "login", sender.Login)
+		return nil
+	}
+	ok, reason, authErr := a.authorizeSender(ctx, repo, sender)
+	if authErr != nil {
+		a.log.Warn("authorization check failed; rejecting command",
+			"repo", repo, "login", sender.Login, "err", authErr)
+		_ = a.commandReply(ctx, repo, number, rejectionMessage(a.cfg.Bot.Handle, "authorization check failed; please retry"))
+		return nil
+	}
+	if !ok {
+		a.log.Info("command rejected: sender not authorized",
+			"repo", repo, "login", sender.Login, "association", sender.AuthorAssociation,
+			"reason", reason)
+		_ = a.commandReply(ctx, repo, number, rejectionMessage(a.cfg.Bot.Handle, reason))
+		return nil
+	}
+	return a.enqueueCommand(ctx, repo, number, command)
+}
+
+// watermarkPath is the file polling mode uses for its persisted watermark and
+// dedupe set. It honours POLLER_WATERMARK_FILE, and falls back to a file next
+// to the database for embedders that build Config by hand.
+func (a *App) watermarkPath() string {
+	if a.cfg.Bot.WatermarkFile != "" {
+		return a.cfg.Bot.WatermarkFile
+	}
+	if a.cfg.Store.Path == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(a.cfg.Store.Path), "poller-watermark.json")
+}
+
+// authorizeSender reports whether the commenter may run privileged bot
+// commands (learn, forget, review, recheck, explain, summarize). It tries the
+// fastest signal first (config allowlist, then author_association from the
+// webhook), and falls back to GitHub's collaborator permission endpoint when
+// neither signal is conclusive. The reason is returned for the rejection
+// reply so users understand why their command did not run.
+func (a *App) authorizeSender(ctx context.Context, repo string, sender server.CommandSender) (bool, string, error) {
+	if sender.IsBot {
+		return false, "bot-authored commands are not accepted", nil
+	}
+	if sender.Login == "" {
+		return false, "missing author identity", nil
+	}
+	for _, login := range a.cfg.Bot.TrustedLogins {
+		if strings.EqualFold(strings.TrimSpace(login), sender.Login) {
+			return true, "", nil
+		}
+	}
+	switch strings.ToUpper(sender.AuthorAssociation) {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return true, "", nil
+	}
+	if a.gh == nil {
+		return false, "GitHub client unavailable for permission check", nil
+	}
+	permission, err := a.gh.GetPermission(ctx, repo, sender.Login)
+	if err != nil {
+		return false, "", err
+	}
+	if permission == "admin" || permission == "write" {
+		return true, "", nil
+	}
+	return false, fmt.Sprintf("@%s does not have write access to this repository (your permission is %q)", sender.Login, permission), nil
+}
+
+// busyMessage tells the user their command was not accepted because an
+// identical command is already queued or running, so nothing is lost silently.
+func busyMessage(handle string) string {
+	return fmt.Sprintf("@%s that command is already queued or running for this pull request; please try again once it finishes.", handle)
+}
+
+// rejectionMessage builds a polite, plain-text reply that names the bot
+// handle so a user who reads the message can address the right bot in a
+// multi-bot repo. The reason is included verbatim.
+func rejectionMessage(handle, reason string) string {
+	if reason == "" {
+		reason = "your account is not authorized to run this command."
+	}
+	return fmt.Sprintf("@%s I can't run that command: %s", handle, reason)
 }
 
 // ReviewPR reviews one pull request. force skips the already-reviewed check,
@@ -338,7 +557,7 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	truncated := len(files) > a.cfg.Bot.MaxFiles
 	manifest := manifestOf(parsed)
 	system := review.SystemPrompt(rc)
-	if a.cfg.Context.Learnings {
+	if a.contextConfig().LearningsEnabled() {
 		paths := make([]string, 0, len(parsed))
 		for _, f := range parsed {
 			paths = append(paths, f.Path)
@@ -386,7 +605,7 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		partial = partial || truncatedChunk
 
 		repoCtx, cstats := a.sectionContext(ctx, repo, pr.Base.SHA, batch)
-		if repoctxMax := a.cfg.Context.MaxTotalChars; repoctxMax > 0 && repoCtx != "" {
+		if repoctxMax := a.contextConfig().MaxTotalChars; repoctxMax > 0 && repoCtx != "" {
 			remaining := repoctxMax - contextChars
 			if remaining <= 0 {
 				repoCtx = ""
@@ -463,7 +682,12 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	})
 
 	verdict := review.Decide(findings, rc.BlockOn)
-	inlinePosted := min(len(findings), maxInline)
+
+	// Carried findings anchor to the previous head, so their lines are not in
+	// this incremental diff and an inline comment would 422. They must not
+	// consume the inline budget either, so the count matches what GitHub shows.
+	comments := inlineComments(findings)
+
 	summary := review.Summary(review.SummaryInput{
 		Meta:         meta,
 		Findings:     findings,
@@ -477,47 +701,22 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		Incremental:  incremental,
 		SinceSHA:     since,
 		ResolvedIDs:  resolvedList,
-		InlinePosted: inlinePosted,
+		InlinePosted: len(comments),
 		Commit:       pr.Head.SHA,
 		Duration:     time.Since(started),
 		RepoURL:      a.cfg.Bot.RepoURL,
+		Now:          started,
 	})
 	if len(summary) > maxBodyChars {
-		summary = summary[:maxBodyChars]
+		summary = clampBody(summary)
 	}
-
-	comments := make([]githubx.ReviewComment, 0, len(findings))
-	for i, f := range findings {
-		if i >= maxInline {
-			break
-		}
-		if f.Carried {
-			// Carried findings anchor to the previous head; their lines are
-			// not in this incremental diff, so an inline comment would 422.
-			continue
-		}
-		comments = append(comments, githubx.ReviewComment{
-			Path: f.File, Line: f.Line, Side: "RIGHT", Body: review.InlineBody(f),
-		})
-	}
-
-	a.deletePrevious(ctx, repo, pr, force)
 
 	event := review.ReviewEvent(verdict.Decision, a.cfg.Bot.AutoApprove)
-	req := githubx.ReviewRequest{CommitID: pr.Head.SHA, Body: summary, Event: event, Comments: comments}
-	reviewID, err := a.gh.CreateReview(ctx, repo, number, req)
-	if err != nil && len(comments) > 0 {
-		a.log.Warn("inline comments rejected; retrying with summary only", "repo", repo, "pr", number, "err", err)
-		req.Comments = nil
-		reviewID, err = a.gh.CreateReview(ctx, repo, number, req)
-	}
-	if err != nil && event != "COMMENT" {
-		a.log.Warn("gated review rejected; retrying as COMMENT", "repo", repo, "pr", number, "err", err)
-		req.Event = "COMMENT"
-		reviewID, err = a.gh.CreateReview(ctx, repo, number, req)
-	}
+	reviewID, err := a.postReview(ctx, repo, pr, force, githubx.ReviewRequest{
+		CommitID: pr.Head.SHA, Body: summary, Event: event, Comments: comments,
+	})
 	if err != nil {
-		return fmt.Errorf("create review: %w", err)
+		return err
 	}
 
 	findingsJSON, _ := json.Marshal(findings)
@@ -628,6 +827,57 @@ func (a *App) maybeAutoMerge(ctx context.Context, repo string, pr *githubx.PullR
 	a.log.Info("auto-merged", "repo", repo, "pr", pr.Number,
 		"merge_sha", sha, "method", a.cfg.Bot.AutoMergeMethod)
 	return true
+}
+
+// postReview posts the new review and only then removes the review it
+// supersedes. Deleting first would leave the pull request with no review at
+// all when the post fails, so this order is load-bearing.
+func (a *App) postReview(ctx context.Context, repo string, pr *githubx.PullRequest, force bool, req githubx.ReviewRequest) (int64, error) {
+	reviewID, err := a.createReview(ctx, repo, pr.Number, req)
+	if err != nil {
+		return 0, err
+	}
+	a.deletePrevious(ctx, repo, pr, force)
+	return reviewID, nil
+}
+
+// createReview posts the review, relaxing the request when GitHub rejects the
+// inline comments or the gating event.
+func (a *App) createReview(ctx context.Context, repo string, number int, req githubx.ReviewRequest) (int64, error) {
+	reviewID, err := a.gh.CreateReview(ctx, repo, number, req)
+	if err != nil && len(req.Comments) > 0 {
+		a.log.Warn("inline comments rejected; retrying with summary only", "repo", repo, "pr", number, "err", err)
+		req.Comments = nil
+		reviewID, err = a.gh.CreateReview(ctx, repo, number, req)
+	}
+	if err != nil && req.Event != "COMMENT" {
+		a.log.Warn("gated review rejected; retrying as COMMENT", "repo", repo, "pr", number, "err", err)
+		req.Event = "COMMENT"
+		reviewID, err = a.gh.CreateReview(ctx, repo, number, req)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("create review: %w", err)
+	}
+	return reviewID, nil
+}
+
+// inlineComments selects the findings that get an inline comment. Carried
+// findings anchor to the previous head, so their lines are not in this diff and
+// an inline comment would 422; they must not consume the inline budget either.
+func inlineComments(findings []review.Finding) []githubx.ReviewComment {
+	comments := make([]githubx.ReviewComment, 0, min(len(findings), maxInline))
+	for _, f := range findings {
+		if len(comments) >= maxInline {
+			break
+		}
+		if f.Carried {
+			continue
+		}
+		comments = append(comments, githubx.ReviewComment{
+			Path: f.File, Line: f.Line, Side: "RIGHT", Body: review.InlineBody(f),
+		})
+	}
+	return comments
 }
 
 // deletePrevious removes a stale review only when re-reviewing the SAME head
@@ -932,8 +1182,19 @@ func manifestOf(files []*diff.File) string {
 	return review.Manifest(summaries)
 }
 
+// clampBody truncates a rendered review body on a rune boundary and appends a
+// visible marker so the reader knows the text was cut. Cutting at a raw byte
+// offset would split a multi-byte rune and post invalid UTF-8.
+func clampBody(body string) string {
+	if len(body) <= maxBodyChars {
+		return body
+	}
+	return truncateBytes(body, maxBodyChars) + "\n\n… (review body truncated)"
+}
+
 // truncateContext cuts at a line boundary so a reference header is never
-// followed by a half line or a split UTF-8 sequence.
+// followed by a half line, and never splits a UTF-8 sequence when the window
+// contains no newline.
 func truncateContext(s string, max int) string {
 	if max <= 0 {
 		return ""
@@ -941,18 +1202,34 @@ func truncateContext(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	cut := s[:max]
+	cut := truncateBytes(s, max)
 	if i := strings.LastIndexByte(cut, '\n'); i > 0 {
 		cut = cut[:i+1]
 	}
 	return cut
 }
 
+// truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.
+func truncateBytes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	// Walk back from the byte limit to a valid UTF-8 rune start.
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 // sectionContext retrieves validated reference code for one section. Shadow
 // mode builds and measures it without sending it, so rollout can be judged on
 // real repositories before a prompt changes.
 func (a *App) sectionContext(ctx context.Context, repo, sha string, chunks []diff.Chunk) (string, repocontext.Stats) {
-	if a.context == nil || a.cfg.Context.Mode == "off" || a.cfg.Context.Mode == "" {
+	mode := a.contextConfig().Mode
+	if a.context == nil || mode == "off" {
 		return "", repocontext.Stats{}
 	}
 	seen := map[string]bool{}
@@ -966,7 +1243,7 @@ func (a *App) sectionContext(ctx context.Context, repo, sha string, chunks []dif
 	}
 
 	text, stats := a.context.Context(ctx, repo, sha, files)
-	if a.cfg.Context.Mode == "shadow" {
+	if mode == "shadow" {
 		if text != "" {
 			a.log.Info("context shadow", "repo", repo, "files", stats.Files,
 				"chars", stats.Chars, "symbols", stats.Symbols,
@@ -978,6 +1255,13 @@ func (a *App) sectionContext(ctx context.Context, repo, sha string, chunks []dif
 		a.log.Info("context is partial", "repo", repo, "source", stats.IndexSource)
 	}
 	return text, stats
+}
+
+// contextConfig returns the context settings with the documented defaults
+// applied, so a hand-built Config cannot disable the engine by leaving fields
+// at their zero value.
+func (a *App) contextConfig() config.Context {
+	return a.cfg.Context.WithDefaults()
 }
 
 func additionsOf(files []*diff.File) int {

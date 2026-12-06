@@ -6,12 +6,14 @@ secrets/
 
 # runtime state
 .ekravo-context/
+.ekravo/
 *.db
 *.db-shm
 *.db-wal
 data/
-ekravo-review.log
+*.log
 .processed_prs.json
+poller-watermark.json
 
 # build output (anchored so cmd/ekravo-review is not ignored)
 bin/

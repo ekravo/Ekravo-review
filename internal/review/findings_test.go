@@ -1,6 +1,7 @@
 package review
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ekravo/Ekravo-review/v2/internal/diff"
@@ -63,6 +64,46 @@ func TestValidateAnchorsContextLineToAddedLine(t *testing.T) {
 	}
 	if kept[0].Line != 3 {
 		t.Fatalf("line = %d, want anchored to 3", kept[0].Line)
+	}
+}
+
+// TestValidateDeletionOnlyHunkNeverAnchorsToOldLine verifies that a finding on
+// a removed line is re-anchored to a new-file line, so a RIGHT-side inline
+// comment is always valid.
+func TestValidateDeletionOnlyHunkNeverAnchorsToOldLine(t *testing.T) {
+	// Deleting the last line of a three-line file: the removed line is old line
+	// 3, but the new file only has lines 1 and 2.
+	p, err := diff.ParseFilePatch("gone.go", "modified", "@@ -1,3 +1,2 @@\n package gone\n \n-func gone() {}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := []Finding{{File: "gone.go", Line: 3, Severity: High, Category: "bug", Title: "removed helper", Fix: "f"}}
+	kept, dropped := Validate(found, []*diff.File{p}, 10)
+	if len(kept) != 1 {
+		t.Fatalf("kept = %d, dropped = %+v", len(kept), dropped)
+	}
+	if kept[0].Line != 2 {
+		t.Fatalf("line = %d, want 2: the nearest new-file context line", kept[0].Line)
+	}
+	if kept[0].Line > 2 {
+		t.Fatalf("line = %d is past the end of the new file", kept[0].Line)
+	}
+}
+
+// TestValidateDeletionOnlyHunkWithoutContextIsSummaryOnly verifies that a hunk
+// with no surviving line drops the finding instead of inventing an anchor.
+func TestValidateDeletionOnlyHunkWithoutContextIsSummaryOnly(t *testing.T) {
+	p, err := diff.ParseFilePatch("gone.go", "modified", "@@ -10,2 +9,0 @@\n-alpha\n-beta\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := []Finding{{File: "gone.go", Line: 10, Severity: High, Category: "bug", Title: "removed", Fix: "f"}}
+	kept, dropped := Validate(found, []*diff.File{p}, 10)
+	if len(kept) != 0 {
+		t.Fatalf("kept = %+v, want none", kept)
+	}
+	if len(dropped) != 1 || !strings.Contains(dropped[0].Reason, "no new-file line") {
+		t.Fatalf("dropped = %+v", dropped)
 	}
 }
 
@@ -144,7 +185,7 @@ func TestSummaryIncludesVerdictAndFindings(t *testing.T) {
 		Model:    "cohere/north-mini-code:free",
 	}
 	out := Summary(in)
-	for _, want := range []string{"o/r/pull/3", "Changes requested", "app/main.go:2", "@owlbot review", "cohere/north-mini-code:free"} {
+	for _, want := range []string{"o/r/pull/3", "Changes requested", "app/main.go:2", "cohere/north-mini-code:free"} {
 		if !contains(out, want) {
 			t.Errorf("summary missing %q:\n%s", want, out)
 		}

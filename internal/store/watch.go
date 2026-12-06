@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -17,8 +18,17 @@ type Watch struct {
 
 const watchKey = "watch"
 
+// ErrCorruptWatch is returned by Watch when the persisted watch row cannot be
+// decoded. The caller can surface it to operators, but the returned Watch is
+// always the safe fail-closed form (All=false, Repos=nil) so a corrupt row
+// never causes the bot to widen its scope to every repository.
+var ErrCorruptWatch = errors.New("watch list is corrupt")
+
 // Watch returns the stored watch list. Installations that never saved one watch
-// everything, which matches the behaviour before the setting existed.
+// everything, which matches the behaviour before the setting existed. A row
+// that exists but cannot be decoded returns ErrCorruptWatch and a Watch with
+// All=false so the bot fails closed rather than reviewing every repository
+// after a bad settings update.
 func (s *Store) Watch(ctx context.Context) (Watch, error) {
 	def := Watch{All: true, Repos: []string{}}
 
@@ -33,7 +43,8 @@ func (s *Store) Watch(ctx context.Context) (Watch, error) {
 
 	var w Watch
 	if err := json.Unmarshal([]byte(raw), &w); err != nil {
-		return def, fmt.Errorf("decode watch: %w", err)
+		s.log.Warn("store: watch row is corrupt, failing closed", "err", err)
+		return Watch{All: false, Repos: []string{}}, fmt.Errorf("%w: %v", ErrCorruptWatch, err)
 	}
 	return normaliseWatch(w), nil
 }

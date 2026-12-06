@@ -5,7 +5,11 @@
   --panel-2: #111113;
   --ink: #f6f4ef;
   --muted: #938f88;
-  --muted-2: #6c6963;
+  /* WCAG 1.4.3 (AA): metadata text is body-size, so it needs >=4.5:1.
+     #8f8a81 measures 5.50:1 on --panel-2 (#111113), 4.95:1 on the lightest
+     card corner (#1c1c1f, panel + 5% white sheen) and 6.12:1 on --bg (#000).
+     The previous #6c6963 was 3.45:1 on --panel-2 and failed AA. */
+  --muted-2: #8f8a81;
   --line: rgba(255, 255, 255, .075);
   --line-strong: rgba(255, 255, 255, .15);
   --accent: #d8ff56;
@@ -260,9 +264,18 @@ body::after {
   background: rgba(12, 12, 14, .94); backdrop-filter: blur(26px) saturate(140%);
   box-shadow: 0 30px 80px -20px #000, 0 1px 0 rgba(255, 255, 255, .06) inset;
   opacity: 0; transform: translateY(-6px) scale(.97); transform-origin: top right;
-  pointer-events: none; transition: opacity .22s var(--ease), transform .3s var(--ease);
+  pointer-events: none;
+  /* WCAG 2.4.3 / 2.1.1: a closed menu is only faded out, so its buttons stayed
+     in the tab order. `visibility: hidden` removes them from focus order and
+     the accessibility tree; it still transitions so the fade-out is kept. */
+  visibility: hidden;
+  transition: opacity .22s var(--ease), transform .3s var(--ease), visibility 0s linear .22s;
 }
-.menu.is-open .menu-pop { opacity: 1; transform: none; pointer-events: auto; }
+.menu.is-open .menu-pop {
+  opacity: 1; transform: none; pointer-events: auto;
+  visibility: visible;
+  transition: opacity .22s var(--ease), transform .3s var(--ease), visibility 0s linear 0s;
+}
 .menu-pop button {
   display: flex; align-items: center; justify-content: space-between;
   width: 100%; padding: 8px 10px; border-radius: 9px;
@@ -289,10 +302,13 @@ body::after {
   border-radius: var(--r);
   background:
     radial-gradient(120% 130% at 0% 0%, rgba(255, 255, 255, .05), transparent 52%),
-    linear-gradient(180deg, rgba(17, 17, 19, .92), rgba(7, 7, 8, .96));
+    linear-gradient(180deg, rgba(17, 17, 19, .97), rgba(7, 7, 8, .99));
   padding: 20px;
   box-shadow: 0 1px 0 rgba(255, 255, 255, .045) inset, 0 30px 70px -40px rgba(0, 0, 0, .95);
-  backdrop-filter: blur(18px) saturate(120%);
+  /* Perf: a backdrop-filter on every card forces a full re-composite of each
+     card (and its background) on every scroll frame. The panel is already
+     near-opaque, so the blur was invisible; a static, slightly denser
+     background reproduces the look with no compositing cost. */
   transition: border-color .4s var(--ease), transform .5s var(--ease), box-shadow .5s var(--ease);
 }
 .card::before {
@@ -331,7 +347,7 @@ body::after {
   background:
     radial-gradient(90% 120% at 88% 110%, rgba(216, 255, 86, .13), transparent 60%),
     radial-gradient(120% 130% at 0% 0%, rgba(255, 255, 255, .055), transparent 52%),
-    linear-gradient(180deg, rgba(17, 17, 19, .92), rgba(7, 7, 8, .96));
+    linear-gradient(180deg, rgba(17, 17, 19, .97), rgba(7, 7, 8, .99));
 }
 .pulse-num {
   font-size: clamp(46px, 5.4vw, 68px); font-weight: 500; line-height: 1;
@@ -811,11 +827,25 @@ code { font-family: var(--mono); font-size: .92em; color: var(--ink); background
 .finding:nth-child(2) { animation-delay: .05s } .finding:nth-child(3) { animation-delay: .1s }
 .finding:nth-child(4) { animation-delay: .15s } .finding:nth-child(n+5) { animation-delay: .2s }
 .finding-top { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
-.sev { width: 6px; height: 6px; border-radius: 50%; flex: none; }
-.sev-critical { background: var(--red); box-shadow: 0 0 10px rgba(255, 122, 122, .7); }
-.sev-high { background: var(--warm); box-shadow: 0 0 10px rgba(255, 192, 120, .55); }
-.sev-medium { background: #e6d36f; box-shadow: 0 0 10px rgba(230, 211, 111, .45); }
-.sev-low { background: var(--muted); }
+/* WCAG 1.4.1 (use of colour): severity was conveyed by dot colour alone.
+   Each dot now carries a visible text label next to it, so the level is
+   readable without perceiving hue (the pseudo-element text is also exposed
+   to assistive tech). Colour is kept purely as reinforcement. */
+.sev {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  font-size: 9px; font-weight: 600; letter-spacing: .11em; text-transform: uppercase;
+  color: var(--muted);
+}
+.sev::before { content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--muted); }
+.sev::after { content: "Info"; }
+.sev-critical::before { background: var(--red); box-shadow: 0 0 10px rgba(255, 122, 122, .7); }
+.sev-high::before { background: var(--warm); box-shadow: 0 0 10px rgba(255, 192, 120, .55); }
+.sev-medium::before { background: #e6d36f; box-shadow: 0 0 10px rgba(230, 211, 111, .45); }
+.sev-low::before { background: var(--muted); }
+.sev-critical::after { content: "Critical"; }
+.sev-high::after { content: "High"; }
+.sev-medium::after { content: "Medium"; }
+.sev-low::after { content: "Low"; }
 .finding-title { font-size: 12.5px; font-weight: 500; letter-spacing: -.01em; }
 .finding-loc { font-family: var(--mono); font-size: 10px; color: var(--muted-2); margin-left: auto; white-space: nowrap; }
 .finding-detail { margin: 0 0 8px; font-size: 12px; color: var(--muted); line-height: 1.6; }
@@ -1004,8 +1034,12 @@ code { font-family: var(--mono); font-size: .92em; color: var(--ink); background
 
 /* ── responsive ─────────────────────────────────────────────────────────── */
 @media (max-width: 1180px) {
-  .hero-grid { grid-template-columns: 1.4fr 1fr 1fr; }
-  .hero-grid .stat:last-child { display: none; }
+  /* Responsive KPI fix: this used to drop to three columns and hide
+     `.hero-grid .stat:last-child`, so the Auto-merged KPI disappeared for the
+     whole 900px-1180px band. Two columns keep all four cards (the pulse card
+     spans the row) instead of deleting one. */
+  .hero-grid { grid-template-columns: 1fr 1fr; }
+  .pulse { grid-column: span 2; }
   .split { grid-template-columns: 1fr; }
 }
 @media (max-width: 900px) {
@@ -1029,7 +1063,6 @@ code { font-family: var(--mono); font-size: .92em; color: var(--ink); background
   .stage { padding: 0 20px 60px; }
   .topbar { padding: 18px 0 16px; }
   .hero-grid { grid-template-columns: 1fr 1fr; }
-  .pulse { grid-column: span 2; }
   .queue-intro { align-items: flex-start; }
   .queue-intro .search { flex-basis: 100%; width: 100%; }
   .queue-controls { width: 100%; justify-content: flex-start; }
@@ -1052,6 +1085,38 @@ code { font-family: var(--mono); font-size: .92em; color: var(--ink); background
   .queue-col { padding: 14px; }
   .drawer { border-left: 0; }
   .spot { display: none; }
+}
+
+@media (forced-colors: active) {
+  /* WCAG 1.4.3 / forced colours: gradient text is painted with
+     `background-clip: text` + `color: transparent`, so Windows High Contrast
+     (and any forced-colours mode) paints the numbers as nothing. Drop the
+     gradient and use the system text colour so they stay readable. */
+  .pulse-num,
+  .stat-num,
+  .repo-nums strong {
+    background: none;
+    color: CanvasText;
+    -webkit-text-fill-color: currentColor;
+  }
+  /* Panels keep a system background so text does not sit on a gradient that
+     forced-colours mode may flatten unpredictably. */
+  .card,
+  .pulse,
+  .menu-pop,
+  .chart-tip {
+    background: Canvas;
+    border-color: CanvasText;
+  }
+  .card::before,
+  .card::after { display: none; }
+  /* Indicators that only used colour now use system colours with a border. */
+  .sev::before { background: CanvasText; border: 1px solid CanvasText; box-shadow: none; }
+  .ring-fill { stroke: Highlight; filter: none; }
+  .chart-line { stroke: Highlight; filter: none; }
+  .spark-bars span,
+  .mini-bars span,
+  .bars span.on { background: CanvasText; }
 }
 
 @media (prefers-reduced-motion: reduce) {

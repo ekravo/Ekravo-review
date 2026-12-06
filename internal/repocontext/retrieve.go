@@ -1,6 +1,7 @@
 package repocontext
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"regexp"
@@ -28,9 +29,25 @@ type candidate struct {
 
 // Retrieve ranks unchanged repository code for one diff section and renders it
 // within budget. Changed files are excluded: the diff already contains them.
+// It is the context-free entry point; callers that own a deadline should use
+// RetrieveContext.
 func (ix *Index) Retrieve(section []*diff.File, opts Options) (string, Stats) {
+	return ix.RetrieveContext(context.Background(), section, opts)
+}
+
+// RetrieveContext is Retrieve with cancellation. Ranking and rendering loops
+// check ctx so a cancelled review stops promptly instead of finishing the
+// full scan. A cancelled retrieval returns an empty block and its partial
+// stats.
+func (ix *Index) RetrieveContext(ctx context.Context, section []*diff.File, opts Options) (string, Stats) {
 	stats := Stats{Mode: "on"}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ix == nil || len(section) == 0 {
+		return "", stats
+	}
+	if ctx.Err() != nil {
 		return "", stats
 	}
 
@@ -40,6 +57,9 @@ func (ix *Index) Retrieve(section []*diff.File, opts Options) (string, Stats) {
 	signals := map[string]bool{}
 
 	for _, f := range section {
+		if ctx.Err() != nil {
+			return "", stats
+		}
 		changed[f.Path] = true
 		for _, h := range f.Hunks {
 			for _, l := range h.Lines {
@@ -90,17 +110,13 @@ func (ix *Index) Retrieve(section []*diff.File, opts Options) (string, Stats) {
 	}
 
 	for name := range signals {
-		defs := ix.Definitions(name)
-		for i, d := range defs {
-			if i >= 3 {
-				break
-			}
+		if ctx.Err() != nil {
+			return "", stats
+		}
+		for _, d := range ix.DefinitionsLimit(name, 3) {
 			add(&candidate{file: d.File, sym: d.Sym, kind: "defines", score: 50})
 		}
-		for i, r := range ix.References(name) {
-			if i >= 6 {
-				break
-			}
+		for _, r := range ix.ReferencesLimit(name, 6) {
 			if changed[ix.Files[r.File].Path] {
 				continue
 			}
@@ -165,7 +181,11 @@ func (ix *Index) Retrieve(section []*diff.File, opts Options) (string, Stats) {
 	}
 
 	if opts.SimHash {
-		ix.addSimilar(cands, changed, section, add)
+		ix.addSimilar(ctx, changed, section, add)
+	}
+
+	if ctx.Err() != nil {
+		return "", stats
 	}
 
 	// Personalized PageRank biases the ranking toward the changed files.
@@ -175,7 +195,7 @@ func (ix *Index) Retrieve(section []*diff.File, opts Options) (string, Stats) {
 			personal[i] = 100
 		}
 	}
-	rank := ix.pageRank(personal, 20)
+	rank := ix.pageRankContext(ctx, personal, 20)
 	maxRank := 0.0
 	for _, r := range rank {
 		if r > maxRank {
@@ -226,6 +246,9 @@ func (ix *Index) Retrieve(section []*diff.File, opts Options) (string, Stats) {
 	for _, c := range ordered {
 		if emitted >= opts.MaxFiles {
 			break
+		}
+		if ctx.Err() != nil {
+			return "", stats
 		}
 		f := ix.Files[c.file]
 		if f == nil {
@@ -395,7 +418,9 @@ func (ix *Index) Impacts(section []*diff.File) string {
 		}
 		from := removed[name]
 		shown := 0
-		for _, r := range ix.References(name) {
+		// Bounded lookup: a high-frequency name may occur thousands of times and
+		// only three usable call sites are reported.
+		for _, r := range ix.ReferencesLimit(name, 32) {
 			f := ix.Files[r.File]
 			if f == nil || f.Path == from {
 				continue
@@ -421,7 +446,7 @@ func (ix *Index) Impacts(section []*diff.File) string {
 		if oldParams[name] == newParams[name] {
 			continue
 		}
-		for _, r := range ix.References(name) {
+		for _, r := range ix.ReferencesLimit(name, 32) {
 			f := ix.Files[r.File]
 			if f == nil || f.Path == removed[name] {
 				continue
@@ -529,34 +554,148 @@ func callArgCount(f *IndexFile, line int, name string) (int, bool) {
 	return 0, false
 }
 
-func (ix *Index) addSimilar(cands map[string]*candidate, changed map[string]bool, section []*diff.File, add func(*candidate)) {
+// similarMaxDistance is the Hamming radius treated as a duplicate.
+const similarMaxDistance = 6
+
+// similarBandCount splits the 64-bit SimHash into disjoint bands. Because the
+// match radius is 6 bits, any pair within the radius shares at least one band
+// (pigeonhole), so a band index finds the same nearest neighbour an exhaustive
+// scan would while touching only a handful of candidates per symbol.
+const similarBandCount = 7
+
+// maxSimilarCandidates caps the symbols compared for one changed symbol. A
+// pathological index cannot turn duplicate detection into a full cross
+// product.
+const maxSimilarCandidates = 512
+
+type simBandKey struct {
+	band int
+	bits uint64
+}
+
+type simRef struct {
+	file int
+	sym  int
+}
+
+var simBandMask, simBandShift = buildSimBands()
+
+func buildSimBands() (masks [similarBandCount]uint64, shifts [similarBandCount]uint) {
+	base := 64 / similarBandCount
+	extra := 64 % similarBandCount
+	offset := uint(0)
+	for b := 0; b < similarBandCount; b++ {
+		size := base
+		if b < extra {
+			size++
+		}
+		masks[b] = uint64(1)<<uint(size) - 1
+		shifts[b] = offset
+		offset += uint(size)
+	}
+	return masks, shifts
+}
+
+// similarBandKeys returns the band keys a SimHash is filed under.
+func similarBandKeys(hash uint64, dst []simBandKey) []simBandKey {
+	dst = dst[:0]
+	for b := 0; b < similarBandCount; b++ {
+		dst = append(dst, simBandKey{band: b, bits: (hash >> simBandShift[b]) & simBandMask[b]})
+	}
+	return dst
+}
+
+// similarIndex files every candidate symbol under its SimHash bands. Symbols in
+// changed files, test files, and symbols without a hash are excluded because
+// addSimilar would never accept them.
+func (ix *Index) similarIndex(changed map[string]bool) map[simBandKey][]simRef {
+	index := make(map[simBandKey][]simRef, len(ix.Files)*2)
+	var keys []simBandKey
+	for i, f := range ix.Files {
+		if f == nil || f.Symbols == nil || changed[f.Path] || f.Test {
+			continue
+		}
+		for k := range f.Symbols.Defs {
+			s := &f.Symbols.Defs[k]
+			if s.SimHash == 0 {
+				continue
+			}
+			keys = similarBandKeys(s.SimHash, keys)
+			for _, key := range keys {
+				index[key] = append(index[key], simRef{file: i, sym: k})
+			}
+		}
+	}
+	return index
+}
+
+// similarCandidates returns the bounded, deterministically ordered candidate
+// set for one symbol. Gathering stops as soon as limit distinct candidates are
+// known, so a bucket holding a large share of the index cannot allocate more
+// than limit entries.
+func similarCandidates(index map[simBandKey][]simRef, hash uint64, limit int) []simRef {
+	var keys []simBandKey
+	keys = similarBandKeys(hash, keys)
+	seen := make(map[simRef]struct{}, 16)
+	out := make([]simRef, 0, 16)
+	for _, key := range keys {
+		for _, r := range index[key] {
+			if _, ok := seen[r]; ok {
+				continue
+			}
+			seen[r] = struct{}{}
+			out = append(out, r)
+			if limit > 0 && len(out) >= limit {
+				goto gathered
+			}
+		}
+	}
+gathered:
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].file == out[b].file {
+			return out[a].sym < out[b].sym
+		}
+		return out[a].file < out[b].file
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func (ix *Index) addSimilar(ctx context.Context, changed map[string]bool, section []*diff.File, add func(*candidate)) {
+	var index map[simBandKey][]simRef
 	for _, f := range section {
+		if ctx.Err() != nil {
+			return
+		}
 		fi := ix.File(f.Path)
-		if fi == nil {
+		if fi == nil || fi.Symbols == nil {
 			continue
 		}
 		for i := range fi.Symbols.Defs {
 			s := &fi.Symbols.Defs[i]
-			if s.SimHash == 0 || len(s.Body) < 40 {
+			if s.SimHash == 0 || s.BodyLen < 40 {
 				continue
 			}
-			bestFile, bestSym, bestDist := -1, -1, 9
-			for j, other := range ix.Files {
-				if other == nil || changed[other.Path] || other.Test {
+			if ctx.Err() != nil {
+				return
+			}
+			if index == nil {
+				index = ix.similarIndex(changed)
+			}
+			bestFile, bestSym, bestDist := -1, -1, similarMaxDistance+1
+			for _, r := range similarCandidates(index, s.SimHash, maxSimilarCandidates) {
+				o := &ix.Files[r.file].Symbols.Defs[r.sym]
+				if o.SimHash == 0 || o.Name == s.Name {
 					continue
 				}
-				for k := range other.Symbols.Defs {
-					o := &other.Symbols.Defs[k]
-					if o.SimHash == 0 || o.Name == s.Name {
-						continue
-					}
-					if d := Hamming(s.SimHash, o.SimHash); d < bestDist {
-						bestDist = d
-						bestFile, bestSym = j, k
-					}
+				if d := Hamming(s.SimHash, o.SimHash); d < bestDist {
+					bestDist = d
+					bestFile, bestSym = r.file, r.sym
 				}
 			}
-			if bestFile >= 0 && bestSym >= 0 && bestDist <= 6 {
+			if bestFile >= 0 && bestSym >= 0 && bestDist <= similarMaxDistance {
 				add(&candidate{file: bestFile, sym: &ix.Files[bestFile].Symbols.Defs[bestSym], kind: "similar", score: 15})
 			}
 		}

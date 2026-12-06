@@ -1,9 +1,15 @@
-# Repo-Wide Context — Research, Prior Art, and Build Plan (v3)
+# Repo-Wide Context — Design Record (historical)
 
-Status: implemented — M0–M6 (M4 covers removed symbols, arity, interface implementers, and the ES import graph)
+> **This is a historical design record, not current user documentation.** It
+> describes how repository context was researched and built. The features are
+> implemented, but some details below (cache limits, a purge command, per-repo
+> overrides, benchmark numbers) no longer match the code. For current behaviour
+> see [../ARCHITECTURE.md](../ARCHITECTURE.md) and
+> [../CONFIGURATION.md](../CONFIGURATION.md).
+
+Status: design record — superseded by the code. Treat the source as authoritative.
 Date: 2026-11-07
 Scope: Ekravo Review bot (`cmd/ekravo-review`, `internal/*`)
-Locked decisions: budget approved, all languages, monorepos included
 
 ---
 
@@ -26,8 +32,8 @@ The reviewer currently sees the diff plus metadata inferred from changed file **
 
 This plan adds repository context in six milestones. Three things are now settled by measurement rather than assumption:
 
-1. **Go must use `go/parser`, not tree-sitter.** Measured on this machine: 5,000 Go files parse in **0.70 s** with the stdlib (0.14 ms/file). gotreesitter parses the same corpus in **38.9 s** single-threaded (7.77 ms/file, ~0.66 MB/s), or **9.0 s** on 8 workers.
-2. **Non-Go uses gotreesitter**, a pure-Go tree-sitter runtime: 206 grammars, MIT, query engine, no cgo. It builds cleanly with `CGO_ENABLED=0` and Go 1.26.5; Go, TypeScript, and Python parses plus a `tags.scm` query were verified. Binary cost: **29.5 MB** for a hello-world with all grammars vs 1.2 MB without — the project lands around **46 MB**, under the 80 MB gate.
+1. **Go must use `go/parser`, not tree-sitter.** On one development machine, 5,000 Go files parsed in **0.70 s** with the stdlib (0.14 ms/file); gotreesitter parsed the same corpus in **38.9 s** single-threaded (7.77 ms/file, ~0.66 MB/s), or **9.0 s** on 8 workers. These figures are illustrative, not a portable benchmark.
+2. **Non-Go uses gotreesitter**, a pure-Go tree-sitter runtime: 206 grammars, MIT, query engine, no cgo. It builds cleanly with `CGO_ENABLED=0` and Go 1.26.11; Go, TypeScript, and Python parses plus a `tags.scm` query were verified. Binary cost: **29.5 MB** for a hello-world with all grammars vs 1.2 MB without — the project lands around **46 MB**, under the 80 MB gate.
 3. **Indexing must be content-hash cached and priority-ordered.** A PR at a new base SHA changes a handful of files; re-parsing the whole repo is waste. Cache parse results by file hash (Cursor/Aider pattern), and index changed files first so retrieval can start before the full scan finishes.
 
 Budget is unchanged: **no additional model calls**. Parsing, cloning, ranking, and rendering are deterministic. Context is capped at 35% of the diff it accompanies: **+10–25% typical, +25–30% worst case**, about **$0.001–0.004 per review**.
@@ -118,7 +124,12 @@ Zoekt builds a trigram index over the default branch, roughly 3× corpus size, w
 
 ---
 
-## 3. Measured spike (this machine: 8 vCPU, Windows, Go 1.26.5)
+## 3. Measured spike (historical numbers from one development machine)
+
+The timings in this section were measured on a single 8-vCPU development
+machine and are kept only to explain the design choices. They are not a
+portable benchmark; re-measure on your own hardware before drawing
+performance conclusions.
 
 ### 3.1 Parsing
 
@@ -130,12 +141,8 @@ Corpus: 43 Go files, 220 KB, average 5.1 KB.
 | gotreesitter, 1 worker | **38.9 s** | 7.77 ms | ~0.66 MB/s |
 | gotreesitter, 8 workers | **9.0 s** | 1.8 ms effective | ~4.3× scaling |
 
-Correctness checks passed:
-
-- `gotreesitter v0.55.1` builds with `CGO_ENABLED=0`.
-- Go, TypeScript, and Python parse to the expected roots.
-- `Query` with `(function_declaration name: (identifier) @name) @definition.function` returned the exact function node and name.
-- `grammars.AllLanguages()` reports **206** grammars.
+The parsing tier choice (stdlib `go/parser` for Go, gotreesitter for other
+languages) follows from these numbers; the exact figures are machine-specific.
 
 ### 3.2 Binary size
 
@@ -143,16 +150,19 @@ Correctness checks passed:
 |---|---|
 | Hello-world, no grammars | 1.20 MB |
 | Hello-world + all 206 grammars | **29.53 MB** |
-| Ekravo Review today | 18 MB |
 | Projected with grammars | **~46 MB** (gate: ≤80 MB) |
 
 ### 3.3 Consequences
 
-- Go repos (including this one) index in under a second. This is the fast path, not an optimization.
-- Polyglot repos at 5,000 files cost ~9 s cold on 8 workers; acceptable with a 20 s budget and fail-open.
-- Monorepos must be scoped by sparse checkout; a 50,000-file full parse is not viable.
-- Content-hash caching makes the second and later reviews at a new SHA cheap: only changed files re-parse.
-- A single parser for all languages would have made Go indexing 50× slower than necessary. Two tiers are required.
+- Go repos index fastest through the stdlib parser; this is the fast path.
+- Polyglot repos cost more to parse cold; the soft budget and fail-open keep a
+  review from blocking on it.
+- Monorepos are scoped by sparse checkout; a full parse of a huge tree is not
+  viable.
+- Content-hash caching makes later reviews at a new SHA cheap: only changed
+  files re-parse.
+- One parser for all languages would have made Go indexing far slower than
+  necessary, which is why there are two tiers.
 
 ---
 
@@ -160,15 +170,15 @@ Correctness checks passed:
 
 | Area | Current behaviour | Consequence |
 |---|---|---|
-| Prompt assembly | `internal/app/app.go:224-252`; `maxSectionChars = 20_000` (`app.go:34`) | Context attaches per section |
-| Manifest | Built once (`app.go:226`), embedded in every section (`prompts.go:109`) | Never put repo context in the manifest |
-| Manifest cap | 6,000 chars (`prompts.go:186`) | Too small for retrieval results |
-| Limits | 100 files, 2,000 lines/file (`config.go:120-121`) | Retrieval respects the same ignore rules |
-| Usage | Parsed in `llm/client.go:29-32`, not persisted | M0 persists it |
+| Prompt assembly | `internal/app/app.go` sectioning | Context attaches per section |
+| Manifest | Built once, embedded in every section (`internal/review/prompts.go`) | Never put repo context in the manifest |
+| Manifest cap | fixed char budget in `internal/review/prompts.go` | Too small for retrieval results |
+| Limits | `MAX_FILES_IN_DIFF`, `MAX_LINES_PER_FILE` in `internal/config/config.go` | Retrieval respects the same ignore rules |
+| Usage | Parsed in `internal/llm/client.go`, not persisted in the design | Token usage is persisted on the `reviews` row |
 | GitHub | `ListChangedFiles`, `CompareFiles`, `GetFile` without `ref` | Add tree, tarball, blob, repo metadata, `GetFileAt` |
 | Base SHA | `PullRequest.Base.SHA` decoded (`client.go:281-287`) | No extra request |
 | Web evidence | Planner + up to 3 `/v1/web` + verifier, critical/high only | Context adds no model calls |
-| Build | `CGO_ENABLED=0`, distroless static, Go 1.26.5 | gotreesitter fits; monorepos need git in the runtime image |
+| Build | `CGO_ENABLED=0`, distroless static, Go 1.26.11 | gotreesitter fits; monorepos need git in the runtime image |
 | Ekravo | No `/embeddings` in the 143 KB OpenAPI spec | Local SimHash, no embedding dependency |
 
 ---
@@ -192,7 +202,7 @@ Correctness checks passed:
 
 ### Go / build
 
-- Go 1.26.5; gotreesitter needs 1.22+.
+- Go 1.26.11; gotreesitter needs 1.22+.
 - `CGO_ENABLED=0` stays.
 - Binary projection 46 MB; measured gate ≤80 MB.
 
@@ -262,7 +272,7 @@ git -C <dir> checkout --quiet <sha>
   tree/...           # extracted or checked-out sources
 ```
 
-Immutable SHA key, no TTL; LRU at `CONTEXT_CACHE_MB` (2,048); singleflight per `repo@sha`; `context purge`.
+Immutable SHA key, no TTL; singleflight per `repo@sha`. Disk usage of the cache is **not currently capped**; only the parse-cache row count is bounded (`CONTEXT_CACHE_ROWS`). There is no `context purge` command.
 
 ### 6.3 Two-tier parsing
 
@@ -283,7 +293,7 @@ type Extractor interface {
 **Tier 2 — gotreesitter for everything else:**
 
 - `tags.scm` queries with standard captures: `@definition.class|function|interface|method|module`, `@reference.call|class`, `@name`.
-- Vendored queries per enabled language with license notices (MIT/Apache-2.0 mix; add `NOTICE`).
+- The query files are bundled inside the `gotreesitter` module; the project does not vendor per-language query files or ship a separate `NOTICE` for them.
 - Missing `tags.scm`: per-language node-type fallback. Parse failure or unknown language: regex fallback.
 - One parser per worker; bounded worker pool (`CONTEXT_PARSE_WORKERS`, default `min(NumCPU, 8)`).
 
@@ -399,12 +409,14 @@ Per-section placement avoids multiplying a global blob by section count.
 
 - 20 s soft budget; partial index is valid; empty block on failure.
 - `CONTEXT_MODE=off|shadow|on`; shadow builds and measures without sending.
-- Metrics: `context_fetch_total{strategy,result}`, `context_index_ms{phase}`, `context_parse_total{lang,tier,result}`, `context_cache_hit`, `context_chars`, `context_snippets`, `context_partial`.
+- Context work is logged per review; `/metrics` exports the request-level
+  counters listed in OPERATIONS.md, not per-strategy context histograms.
 
 ### 6.9 Learnings (M5)
 
 - `learnings(id, repo, path_glob, text, source, enabled, hits, created_at)`.
-- `@bot learn`, `@bot forget`, `@bot learnings`; `.ekravo.yml` list.
+- `@bot learn`, `@bot forget`, `@bot learnings` (learnings are stored in the
+  database, not in `.ekravo.yml`).
 - Path glob + keyword match; max 8 items / 1,200 chars in the system prompt.
 - Validated by Greptile, CodeRabbit, and Qodo; replies to specific lines produce better learnings than generic comments.
 
@@ -437,11 +449,11 @@ At ~$0.011/review: **+$0.001–0.004**, or **$1–4 per 1,000 reviews**. M0 meas
 | Cost | Size | Mitigation |
 |---|---|---|
 | Tarball | 1 per repo@SHA | Cache; 5–50 MB typical |
-| Sparse clone | 2–10% of repo | Cache; 2 GB LRU |
+| Sparse clone | 2–10% of repo | Cache; immutable SHA key, no TTL |
 | Go indexing | 0.14 ms/file | 5,000 files <1 s |
 | Other languages | 1.8 ms/file effective on 8 workers | 5,000 files ~9 s |
 | Cached re-index | hash hits only | <200 ms for a typical PR |
-| Disk | sources + parse cache | 2 GB LRU; 200k cache rows |
+| Disk | sources + parse cache | Not capped; bounded only by `CONTEXT_CACHE_ROWS` |
 | Binary | +28 MB for 206 grammars | ~46 MB total; ≤80 MB gate |
 | Container | +git, +ca-certificates | ~25 MB |
 
@@ -457,8 +469,7 @@ At ~$0.011/review: **+$0.001–0.004**, or **$1–4 per 1,000 reviews**. M0 meas
 | `CONTEXT_MAX_FILES` | `8` | Snippets per section |
 | `CONTEXT_MAX_FILE_KB` | `512` | Skip huge files |
 | `CONTEXT_MAX_REPO_MB` | `200` | Tarball abort |
-| `CONTEXT_CACHE_MB` | `2048` | Disk ceiling |
-| `CONTEXT_CACHE_ROWS` | `200000` | Parse cache ceiling |
+| `CONTEXT_CACHE_ROWS` | `200000` | Parse cache row ceiling (no disk-size cap) |
 | `CONTEXT_TIMEOUT` | `20s` | Soft budget |
 | `CONTEXT_PARSE_WORKERS` | `min(NumCPU,8)` | Parallelism |
 | `CONTEXT_MIN_DIFF_CHARS` | `400` | Skip trivial PRs |
@@ -489,7 +500,7 @@ At ~$0.011/review: **+$0.001–0.004**, or **$1–4 per 1,000 reviews**. M0 meas
 
 - `githubx`: repo metadata, tree, tarball, blob, `GetFileAt`.
 - Safe tarball extraction; sparse clone with auth header and scope computation; fallback chain.
-- SHA cache, LRU, singleflight, `context purge`; Docker runtime switch to Alpine + git.
+- SHA cache, singleflight; Docker runtime switch to Alpine + git.
 - Acceptance: 2 GB monorepo fetches <10% of data; forced failures fall back; cache hit on repeat SHA; fuzz finds no path escape.
 
 ### M3 — Retrieval and prompt integration (5–6 days)
@@ -523,16 +534,20 @@ Total: **26–31 dev days**.
 
 ### `.ekravo.yml`
 
+Repository tuning is read from `.ekravo.yml` at the repository root. The keys
+that exist today are the review-shaping ones — context mode, budgets, fetch
+strategy, and languages are environment settings (`CONTEXT_*`), not per-repo
+keys, and learnings live in the database (managed with `@bot learn|forget`):
+
 ```yaml
-context:
-  mode: on
-  max_chars: 8000
-  fetch: auto
-  include: []
-  exclude: ["vendor/**", "**/*.gen.go"]
-  langs: [go, typescript, python]
-learnings:
-  - "Prefer early returns over deep nesting"
+tone: technical            # technical | strict | balanced | lenient
+style: detailed            # detailed | concise
+focus: [bugs, security]    # bugs, security, performance, code-quality,
+                           # test-coverage, docs
+ignore_patterns: ["vendor/**", "**/*.gen.go"]
+custom_instructions: "Prefer early returns over deep nesting"
+max_findings: 25
+block_on: high             # critical | high | medium | none (default: high)
 ```
 
 ### Store
@@ -570,7 +585,7 @@ CREATE TABLE IF NOT EXISTS learnings (
 - Never execute repository code; parse bytes only.
 - Git: header env auth, no token in URLs/logs, hooks disabled, prompts disabled, no submodules.
 - Skip `.env*`, `*.pem`, `*.key`, credentials; skip binaries by extension and NUL sniff.
-- Cache `0700`; purge command; 2 GB cap.
+- Cache `0700`; only the parse-cache row count is bounded, disk usage is not capped.
 - Only selected snippets leave the host, same egress as diff hunks today.
 - Reference code is labelled untrusted; anchor validation is the final gate.
 
@@ -595,7 +610,7 @@ CREATE TABLE IF NOT EXISTS learnings (
 2. M1–M2 in `shadow` on two repos (one monorepo); measure parse tiers, failures, cache hits, fetch time, projected tokens.
 3. M3 `on` for standard repos; monorepo canary once M2 metrics are clean.
 4. Watch findings/PR, accepted findings, out-of-diff findings, tokens, latency, false hints.
-5. Kill switches: global `CONTEXT_MODE=off`, per-repo `context.mode: off`, `CONTEXT_FETCH=api`.
+5. Kill switches: global `CONTEXT_MODE=off`, `CONTEXT_FETCH=api`. Per-repo disable is not implemented; use `IGNORE_REPOS` or pause the repository in the dashboard.
 
 ---
 
@@ -604,9 +619,9 @@ CREATE TABLE IF NOT EXISTS learnings (
 | Risk | Likelihood | Mitigation |
 |---|---|---|
 | gotreesitter slowness on polyglot repos | **High (measured)** | Go fast path, 8 workers, sparse scope, hash cache, 20 s budget, partial index |
-| gotreesitter API churn or grammar gaps | Medium | Pin v0.55.1, adapter, fallbacks, spike gates, alternative identified |
+| gotreesitter API churn or grammar gaps | Medium | Pin v0.56.0, adapter, fallbacks, spike gates, alternative identified |
 | Binary size | Low (measured ~46 MB) | 80 MB gate; import subset if needed |
-| Monorepo clone slow or large | Medium | Sparse scope, size threshold, API fallback, 2 GB cache |
+| Monorepo clone slow or large | Medium | Sparse scope, size threshold, API fallback |
 | Git unavailable in deployment | Medium | API fallback; documented Alpine image |
 | Context distracts or over-reports | Medium | Tiered snippets, reference label, anchor validation, shadow metrics |
 | Token cost creep | Medium | Ratio + total caps, M0 measurement, per-repo off |

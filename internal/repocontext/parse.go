@@ -1,6 +1,7 @@
 package repocontext
 
 import (
+	"context"
 	"errors"
 	"path"
 	"regexp"
@@ -12,15 +13,27 @@ import (
 // ErrUnsupportedLang means no grammar and no useful fallback apply.
 var ErrUnsupportedLang = errors.New("unsupported language")
 
+// regexDefName is the capture name used by regexDef. The extractor looks the
+// group up by name, so the definition cannot silently break when a capture is
+// added or reordered in the pattern.
+const regexDefName = "name"
+
 var (
-	regexDef = regexp.MustCompile(`(?m)^\s*(?:export\s+)?(?:async\s+)?(?:def|func|function|class|interface|struct|type|module|object|trait)\s+([A-Za-z_$][\w$]*)`)
+	regexDef = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?(?:def|func|function|class|interface|struct|type|module|object|trait)[ \t]+(?P<` + regexDefName + `>[A-Za-z_$][\w$]*)`)
 	regexRef = regexp.MustCompile(`[A-Za-z_$][\w$]*`)
 )
 
 // Parse dispatches one file to the fastest correct extractor. Languages is an
-// optional allow-list; nil means every registered grammar.
-func Parse(filePath string, src []byte, languages []string) (*FileSymbols, error) {
-	fs, err := parseFile(filePath, src, languages)
+// optional allow-list; nil means every registered grammar. Parsing stops
+// promptly when ctx is cancelled and reports ctx.Err().
+func Parse(ctx context.Context, filePath string, src []byte, languages []string) (*FileSymbols, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	fs, err := parseFile(ctx, filePath, src, languages)
 	if fs == nil {
 		return nil, err
 	}
@@ -33,10 +46,10 @@ func Parse(filePath string, src []byte, languages []string) (*FileSymbols, error
 	return fs, err
 }
 
-func parseFile(filePath string, src []byte, languages []string) (*FileSymbols, error) {
+func parseFile(ctx context.Context, filePath string, src []byte, languages []string) (*FileSymbols, error) {
 	ext := strings.ToLower(path.Ext(filePath))
 	if ext == ".go" {
-		return parseGo(filePath, src)
+		return parseGo(ctx, filePath, src)
 	}
 	entry := grammars.DetectLanguage(filePath)
 	if entry == nil {
@@ -45,10 +58,13 @@ func parseFile(filePath string, src []byte, languages []string) (*FileSymbols, e
 	if len(languages) > 0 && !allowed(strings.ToLower(entry.Name), languages) {
 		return nil, ErrUnsupportedLang
 	}
-	fs, err := parseTree(filePath, src, entry)
+	fs, err := parseTree(ctx, filePath, src, entry)
 	if err == nil && (len(fs.Defs) > 0 || len(fs.Refs) > 0) {
 		fs.Imports = extractImports(src)
 		return fs, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 	fs, ferr := parseRegex(filePath, src)
 	if ferr == nil {
@@ -66,22 +82,36 @@ func allowed(lang string, languages []string) bool {
 	return false
 }
 
+// parseRegex is the last-resort extractor for languages with no grammar. It
+// records byte offsets for each definition so the index can still build a body
+// and a SimHash, and it resolves the name capture by name rather than by
+// position.
 func parseRegex(filePath string, src []byte) (*FileSymbols, error) {
 	out := &FileSymbols{Path: filePath, Lang: "text", Imports: extractImports(src)}
+	nameIdx := regexDef.SubexpIndex(regexDefName)
 	lines := strings.Split(string(src), "\n")
+	offset := 0
 	for i, line := range lines {
-		if m := regexDef.FindStringSubmatch(line); m != nil {
-			out.Defs = append(out.Defs, Symbol{
-				Name: m[1], Kind: "definition", Line: i + 1, EndLine: i + 1,
-				Signature: cleanSignature(line),
-				Exported:  m[1][0] >= 'A' && m[1][0] <= 'Z',
-			})
+		if nameIdx >= 0 {
+			if loc := regexDef.FindStringSubmatchIndex(line); loc != nil {
+				start, end := loc[2*nameIdx], loc[2*nameIdx+1]
+				if start >= 0 && end > start {
+					name := line[start:end]
+					out.Defs = append(out.Defs, Symbol{
+						Name: name, Kind: "definition", Line: i + 1, EndLine: i + 1,
+						StartByte: offset + loc[0], EndByte: offset + len(line),
+						Signature: cleanSignature(line),
+						Exported:  name[0] >= 'A' && name[0] <= 'Z',
+					})
+				}
+			}
 		}
 		for _, m := range regexRef.FindAllString(line, -1) {
 			if len(m) >= 3 && !stopWords[m] {
 				out.Refs = append(out.Refs, Ref{Name: m, Line: i + 1, Kind: "identifier"})
 			}
 		}
+		offset += len(line) + 1
 	}
 	if len(out.Refs) > 4000 {
 		out.Refs = out.Refs[:4000]

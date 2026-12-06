@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ekravo/Ekravo-review/v2/internal/config"
 	"github.com/ekravo/Ekravo-review/v2/internal/diff"
@@ -147,7 +149,8 @@ func ParseFindings(raw []byte) ([]Finding, error) {
 }
 
 // Validate enforces the invariant that matters most: every finding points at a
-// real added line in this PR. Unanchored findings are dropped, not guessed.
+// line that exists in the new file, so a RIGHT-side inline comment can never
+// point past the end of the file. Unanchored findings are dropped, not guessed.
 func Validate(findings []Finding, files []*diff.File, max int) ([]Finding, []Dropped) {
 	byPath := make(map[string]*diff.File, len(files))
 	for _, f := range files {
@@ -198,16 +201,16 @@ func Validate(findings []Finding, files []*diff.File, max int) ([]Finding, []Dro
 
 		line, ok := anchor(target, f.Line)
 		if !ok {
-			dropped = append(dropped, Dropped{f, fmt.Sprintf("line %d has no added line nearby", f.Line)})
+			dropped = append(dropped, Dropped{f, fmt.Sprintf("line %d has no new-file line nearby", f.Line)})
 			continue
 		}
 		f.Line = line
 
 		if len(f.Detail) > 1500 {
-			f.Detail = f.Detail[:1500] + "…"
+			f.Detail = truncateUTF8(f.Detail, 1500)
 		}
 		if len(f.Fix) > 1000 {
-			f.Fix = f.Fix[:1000] + "…"
+			f.Fix = truncateUTF8(f.Fix, 1000)
 		}
 
 		if selfContradictoryClaim(f) {
@@ -249,13 +252,10 @@ func anchor(f *diff.File, line int) (int, bool) {
 	if line <= 0 {
 		return 0, false
 	}
-	if _, ok := f.AddedLineNumbers()[line]; ok {
-		return line, true
-	}
-	if got, ok := f.AnchorLine(line); ok {
-		return got, true
-	}
-	return 0, false
+	// AnchorLine always returns a new-file line: an added line when the hunk
+	// adds anything, otherwise a surviving context line. A deletion-only hunk
+	// with no context reports false so the finding stays in the summary.
+	return f.AnchorLine(line)
 }
 
 var quotedToken = regexp.MustCompile(`['"` + "`" + `]([^'"` + "`" + `]{1,80})['"` + "`" + `]`)
@@ -461,11 +461,174 @@ func firstSentence(s string) string {
 	if s == "" {
 		return ""
 	}
-	if i := strings.IndexAny(s, ".!?\n"); i > 0 {
-		return s[:i]
+	// Split only on terminators (./!/?) that are followed by whitespace or
+	// end-of-input AND sit at rune index >= 20. This skips abbreviations
+	// like "e.g." (period followed by a letter) and version markers like
+	// "v1.2.3" (period between digits).
+	const minIdx = 20
+	runes := []rune(s)
+	for i, r := range runes {
+		if r != '.' && r != '!' && r != '?' {
+			continue
+		}
+		// Must be followed by whitespace or end-of-input.
+		if i+1 < len(runes) {
+			next := runes[i+1]
+			if next != ' ' && next != '\t' && next != '\n' && next != '\r' {
+				continue
+			}
+		}
+		if i < minIdx {
+			continue
+		}
+		return strings.TrimSpace(string(runes[:i+1]))
 	}
-	if len(s) > 120 {
-		return s[:120]
+	// No terminator found; fall back to a word-boundary truncation.
+	return truncateUTF8(s, 120)
+}
+
+// truncateUTF8 cuts s at a rune boundary at or before n bytes, appending "…"
+// only when characters were actually dropped.
+func truncateUTF8(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	// Walk back from the byte limit to a valid UTF-8 rune start.
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	if n <= 0 {
+		return ""
+	}
+	return s[:n] + "…"
+}
+
+// sanitizeModelText neutralizes anything in model-written text that could
+// forge markdown structure when echoed into a comment: headings, blockquotes,
+// callouts, HTML, and HTML-comment terminators.
+func sanitizeModelText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "-->", "-- >")
+	// Break callout markers even after the leading > was escaped to &gt;.
+	s = strings.ReplaceAll(s, "[!", "&#91;!")
+	// Escape raw < and > that are not part of an already-safe entity.
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s = b.String()
+	// Prefix line-leading markdown headings so models cannot forge top-level
+	// structure inside quoted text. Callout markers and blockquotes are already
+	// neutralised above ("[!" and ">" were rewritten), so they cannot start a
+	// line by the time we get here.
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		trim := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trim, "#") {
+			lines[i] = line[:len(line)-len(trim)] + "\\" + trim
+		}
+	}
+	s = strings.Join(lines, "\n")
+	// Collapse runs of three or more newlines into two.
+	for strings.Contains(s, "\n\n\n") {
+		s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
 	}
 	return s
+}
+
+// mdCell keeps model-written text inside one markdown table cell: it
+// sanitizes the markdown and then escapes characters that would break the
+// cell boundary.
+func mdCell(s string) string {
+	s = sanitizeModelText(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString("\\\\")
+		case '|':
+			b.WriteString("\\|")
+		case '`':
+			b.WriteString("\\`")
+		case '\n':
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// safeURL parses raw as an absolute URL and returns it unchanged only when
+// the scheme is http(s) and the host is non-empty. Any other value is
+// rejected so it can be omitted from rendered output.
+func safeURL(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return "", false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", false
+	}
+	if u.Host == "" {
+		return "", false
+	}
+	return raw, true
+}
+
+// prURL builds a clickable link to the pull request: prefers the API-provided
+// Meta.URL after validating it, otherwise constructs one from the repo. When
+// neither is available it returns the empty string so the renderer can omit
+// the link rather than emit a broken one.
+func prURL(metaURL, repo string, number int) string {
+	if u, ok := safeURL(metaURL); ok {
+		return u
+	}
+	if repo == "" || number <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)
+}
+
+// locationURL returns the blob link for a finding. When repo is empty the
+// link is omitted; when commit is empty "HEAD" is used as the ref so GitHub
+// resolves to the default branch.
+func locationURL(repo, commit, path string, line int) string {
+	if repo == "" || path == "" || line <= 0 {
+		return ""
+	}
+	ref := strings.TrimSpace(commit)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	segs := strings.Split(path, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return fmt.Sprintf("https://github.com/%s/blob/%s/%s#L%d", repo, ref, strings.Join(segs, "/"), line)
+}
+
+// pluralize returns "1 thing" or "N things" using English rules.
+func pluralize(n int, singular, plural string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, singular)
+	}
+	return fmt.Sprintf("%d %s", n, plural)
 }

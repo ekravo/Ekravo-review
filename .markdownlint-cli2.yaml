@@ -1,0 +1,53 @@
+# markdownlint-cli2 configuration for CI (see .github/workflows/ci.yml).
+#
+# The rules below are disabled or relaxed because the documents that violate
+# them are prose/design files that are intentionally formatted that way. Re-run
+# `npx markdownlint-cli2` after touching this file; every remaining rule is
+# enforced on all Markdown in the repository.
+config:
+  default: true
+
+  # Line length is not enforced: docs/design/ carries benchmark tables and
+  # long rationale lines that read better unwrapped. Re-enable once those are
+  # rewritten; see docs/design/repo-context.md.
+  MD013: false
+
+  # Reference lists intentionally use bare URLs.
+  MD034: false
+
+  # Table pipe spacing (markdownlint 0.40+) is a formatter concern; tables in
+  # docs/ use a compact style.
+  MD060: false
+
+  # Fenced blocks without a language are used for plain output samples.
+  MD040: false
+
+  # Repeated headings are expected in per-feature design sections.
+  MD024:
+    siblings_only: true
+
+  # A heading is not required on every file (fragments, include-style files).
+  MD041: false
+
+  # Single trailing newline and blank-line placement are enforced by gofmt-style
+  # editor settings, not by this linter.
+  MD047: false
+  MD012: false
+
+  # Space inside inline code is used deliberately for readability in tables.
+  MD038: false
+
+  # Some wide tables are hand-aligned; column count is reviewed by humans.
+  MD056: false
+
+  # README mixes indented command blocks with a fenced architecture diagram;
+  # consistency across the file is not worth rewrapping the diagram.
+  MD046: false
+
+globs:
+  - "**/*.md"
+  - "**/*.markdown"
+
+ignores:
+  - "node_modules/**"
+  - "bin/**"

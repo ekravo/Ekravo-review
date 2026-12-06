@@ -21,7 +21,7 @@ func TestReposIncludesAvailableWithoutReviews(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	cfg := &config.Config{
-		Bot:       config.Bot{Handle: "ekravo", Address: ":0"},
+		Bot:       config.Bot{Handle: "ekravo", Address: "127.0.0.1:0"},
 		Dashboard: config.Dashboard{Enabled: true},
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -65,7 +65,7 @@ func TestReposSurvivesGithubFailure(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	cfg := &config.Config{
-		Bot:       config.Bot{Handle: "ekravo", Address: ":0"},
+		Bot:       config.Bot{Handle: "ekravo", Address: "127.0.0.1:0"},
 		Dashboard: config.Dashboard{Enabled: true},
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

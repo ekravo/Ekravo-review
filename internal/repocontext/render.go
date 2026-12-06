@@ -17,13 +17,19 @@ func renderSnippet(f *IndexFile, sym *Symbol, refLine int, full bool, maxLines i
 	if maxLines <= 0 || maxLines > maxSnippetLines {
 		maxLines = maxSnippetLines
 	}
+	// Symbols are shared with the cached index and with other concurrent
+	// retrievals, so never write through the pointer we were handed.
+	if sym != nil {
+		cp := *sym
+		if cp.EndLine < cp.Line {
+			cp.EndLine = cp.Line
+		}
+		sym = &cp
+	}
 	lines := strings.Split(string(f.Source), "\n")
 
 	start, end := 0, 0
 	label := "reference"
-	if sym != nil && sym.EndLine < sym.Line {
-		sym.EndLine = sym.Line
-	}
 	switch {
 	case sym != nil && refLine > 0:
 		start, end = sym.Line, sym.EndLine

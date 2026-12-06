@@ -12,13 +12,23 @@ import (
 //go:embed assets
 var embedded embed.FS
 
+// contentSecurityPolicy allows no third-party origins: the dashboard ships its
+// own CSS, JS, and iconography, and uses system font stacks.
 const contentSecurityPolicy = "default-src 'self'; " +
 	"script-src 'self'; " +
-	"style-src 'self' https://fonts.googleapis.com; " +
-	"font-src https://fonts.gstatic.com; " +
+	"style-src 'self'; " +
+	"font-src 'self'; " +
 	"img-src 'self' data:; " +
 	"connect-src 'self'; " +
 	"base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+// isAPIPath reports whether the request is for the JSON API. Unknown API paths
+// must return 404, never the SPA shell: a typo in a client fetch should surface
+// as a missing endpoint, not as HTML that fails to parse as JSON.
+func isAPIPath(p string) bool {
+	p = strings.ToLower(path.Clean("/" + p))
+	return p == "/api" || strings.HasPrefix(p, "/api/")
+}
 
 // Handler returns the static file handler with SPA fallback.
 func Handler() http.Handler {
@@ -32,6 +42,12 @@ func Handler() http.Handler {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		if isAPIPath(r.URL.Path) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.NotFound(w, r)
 			return
 		}
 

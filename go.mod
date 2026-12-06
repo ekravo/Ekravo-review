@@ -1,6 +1,6 @@
 module github.com/ekravo/Ekravo-review/v2
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/odvcencio/gotreesitter v0.56.0

@@ -3,6 +3,7 @@ package githubx
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -55,8 +56,33 @@ func (c *Client) DownloadTarball(ctx context.Context, repo, ref string, w io.Wri
 	return err
 }
 
-// ListTree returns the recursive tree for a commit.
+// TreeResult is a recursive tree listing plus GitHub's truncation flag.
+// Truncated is true when GitHub refused to return the whole tree because the
+// repository exceeds its entry limit; Entries is then an incomplete listing.
+type TreeResult struct {
+	Entries   []TreeEntry
+	Truncated bool
+}
+
+// ListTree returns the recursive tree for a commit. When GitHub truncates the
+// listing it returns the entries it did get together with ErrTreeTruncated, so
+// callers never mistake a partial tree for a complete one. Use ListTreeResult to
+// inspect the truncation flag without treating it as an error.
 func (c *Client) ListTree(ctx context.Context, repo, ref string) ([]TreeEntry, error) {
+	res, err := c.ListTreeResult(ctx, repo, ref)
+	if err != nil {
+		return nil, err
+	}
+	if res.Truncated {
+		return res.Entries, fmt.Errorf("%w: %s@%s has more entries than GitHub returns", ErrTreeTruncated, repo, ref)
+	}
+	return res.Entries, nil
+}
+
+// ListTreeResult returns the recursive tree for a commit together with GitHub's
+// truncation flag. A truncated result is not an error here: the caller decides
+// whether to fall back to another fetch strategy.
+func (c *Client) ListTreeResult(ctx context.Context, repo, ref string) (TreeResult, error) {
 	path := "/repos/" + repo + "/git/trees/" + url.PathEscape(ref) + "?recursive=1"
 	var out struct {
 		Tree []struct {
@@ -67,7 +93,7 @@ func (c *Client) ListTree(ctx context.Context, repo, ref string) ([]TreeEntry, e
 		Truncated bool `json:"truncated"`
 	}
 	if err := c.request(ctx, http.MethodGet, path, nil, &out); err != nil {
-		return nil, err
+		return TreeResult{}, err
 	}
 	entries := make([]TreeEntry, 0, len(out.Tree))
 	for _, e := range out.Tree {
@@ -75,29 +101,30 @@ func (c *Client) ListTree(ctx context.Context, repo, ref string) ([]TreeEntry, e
 			Path: e.Path, Size: e.Size, Dir: e.Type == "tree",
 		})
 	}
-	return entries, nil
+	return TreeResult{Entries: entries, Truncated: out.Truncated}, nil
 }
 
-// FileAt reads a file pinned to a commit.
-func (c *Client) FileAt(ctx context.Context, repo, filePath, ref string) ([]byte, error) {
+// escapeContentPath percent-encodes each segment of a repository path so that a
+// file name containing '?', '#', or a space cannot change the request URL.
+func escapeContentPath(filePath string) string {
 	segments := strings.Split(filePath, "/")
 	for i := range segments {
 		segments[i] = url.PathEscape(segments[i])
 	}
-	path := "/repos/" + repo + "/contents/" + strings.Join(segments, "/") + "?ref=" + url.QueryEscape(ref)
+	return strings.Join(segments, "/")
+}
 
-	var out struct {
-		Content  string `json:"content"`
-		Encoding string `json:"encoding"`
-		Size     int    `json:"size"`
-	}
+// FileAt reads a file pinned to a commit. Files GitHub refuses to inline
+// (encoding "none") are fetched from the blob endpoint; when no blob sha is
+// available it returns a typed error instead of empty bytes.
+func (c *Client) FileAt(ctx context.Context, repo, filePath, ref string) ([]byte, error) {
+	path := "/repos/" + repo + "/contents/" + escapeContentPath(filePath) + "?ref=" + url.QueryEscape(ref)
+
+	var out contentResponse
 	if err := c.request(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
 	}
-	if out.Encoding != "base64" {
-		return []byte(out.Content), nil
-	}
-	return base64.StdEncoding.DecodeString(strings.ReplaceAll(out.Content, "\n", ""))
+	return c.decodeContent(ctx, repo, filePath, out)
 }
 
 // GitAuthHeader builds the git http.extraheader value for a repository token.
