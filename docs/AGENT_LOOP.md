@@ -92,6 +92,7 @@ by `GET /api/reviews` and `GET /api/reviews/{id}`.
   your current head; a newer one is coming.
 - Previous rounds' reviews are kept on the PR (only a forced re-review of the
   same head replaces its predecessor), so you can diff rounds.
+
 ## Model output contract (schema validation)
 
 Every model reply is validated at runtime before a finding is used. The
