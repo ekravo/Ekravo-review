@@ -41,23 +41,32 @@ const (
 // FindingState is the durable lifecycle record for one finding fingerprint on
 // one pull request.
 type FindingState struct {
-	ID           int64         `json:"id"`
-	Fingerprint  string        `json:"fingerprint"`
-	Repo         string        `json:"repo"`
-	PR           int           `json:"pr"`
-	File         string        `json:"file"`
-	Line         int           `json:"line"`
-	Severity     string        `json:"severity"`
-	Category     string        `json:"category"`
-	Title        string        `json:"title"`
-	Status       FindingStatus `json:"status"`
-	WaivedBy     string        `json:"waived_by,omitempty"`
-	WaivedAt     time.Time     `json:"waived_at,omitempty"`
-	WaiverReason string        `json:"waiver_reason,omitempty"`
-	FirstSeenSHA string        `json:"first_seen_sha,omitempty"`
-	LastSeenSHA  string        `json:"last_seen_sha,omitempty"`
-	FirstSeenAt  time.Time     `json:"first_seen_at"`
-	LastSeenAt   time.Time     `json:"last_seen_at"`
+	ID                int64         `json:"id"`
+	Fingerprint       string        `json:"fingerprint"`
+	Repo              string        `json:"repo"`
+	PR                int           `json:"pr"`
+	File              string        `json:"file"`
+	Path              string        `json:"path"`
+	Line              int           `json:"line"`
+	Severity          string        `json:"severity"`
+	Category          string        `json:"category"`
+	Title             string        `json:"title"`
+	Body              string        `json:"body,omitempty"`
+	Evidence          string        `json:"evidence,omitempty"`
+	Status            FindingStatus `json:"status"`
+	WaivedBy          string        `json:"waived_by,omitempty"`
+	WaivedAt          time.Time     `json:"waived_at,omitempty"`
+	WaiverReason      string        `json:"waiver_reason,omitempty"`
+	ReviewID          int64         `json:"review_id,omitempty"`
+	FirstSeenSHA      string        `json:"first_seen_sha,omitempty"`
+	LastSeenSHA       string        `json:"last_seen_sha,omitempty"`
+	FirstSeenReviewID int64         `json:"first_seen_review_id,omitempty"`
+	LastSeenReviewID  int64         `json:"last_seen_review_id,omitempty"`
+	ResolvedReviewID  int64         `json:"resolved_review_id,omitempty"`
+	FirstSeenAt       time.Time     `json:"first_seen_at"`
+	LastSeenAt        time.Time     `json:"last_seen_at"`
+	CreatedAt         time.Time     `json:"created_at"`
+	UpdatedAt         time.Time     `json:"updated_at"`
 	// Rounds counts how many review rounds reported this fingerprint. A row
 	// created by a waiver alone has 0: no review has observed it yet.
 	Rounds int `json:"rounds"`
@@ -87,6 +96,10 @@ type FindingUpdate struct {
 	Severity    string
 	Category    string
 	Title       string
+	// Body and Evidence are the human-readable detail and the verification
+	// note, persisted so a lifecycle row is useful on its own.
+	Body     string
+	Evidence string
 }
 
 // RoundResult is what one review round did to the lifecycle record.
@@ -110,6 +123,11 @@ type schemaMigration struct {
 // findingsMigrationVersion is the schema version that introduced the findings
 // lifecycle tables. It is the first versioned migration in this repository.
 const findingsMigrationVersion = 1
+
+// reviewLifecycleMigrationVersion adds review-scoped finding columns, the
+// review_events audit trail, and the waivers table. It upgrades an existing
+// database in place: the R5 tables stay usable, so history is never dropped.
+const reviewLifecycleMigrationVersion = 2
 
 // findingsDDL creates the lifecycle tables. Every statement is idempotent so a
 // database that already carries the tables from an interrupted migration is
@@ -153,10 +171,52 @@ CREATE INDEX IF NOT EXISTS idx_finding_events_finding ON finding_events(finding_
 CREATE INDEX IF NOT EXISTS idx_finding_events_pr ON finding_events(repo, pr, id DESC);
 `
 
+// reviewLifecycleDDL extends findings with review identity and the optional
+// detail fields, then adds the review-scoped audit trail and the waivers table.
+// ALTER TABLE is safe here because the migration is versioned and runs inside
+// one transaction: a failure rolls back every statement.
+const reviewLifecycleDDL = `
+ALTER TABLE findings ADD COLUMN review_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN path TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN body TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN evidence TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN first_seen_review_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN last_seen_review_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN resolved_review_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+UPDATE findings SET path = file WHERE path = '';
+UPDATE findings SET created_at = first_seen_at WHERE created_at = '';
+UPDATE findings SET updated_at = last_seen_at WHERE updated_at = '';
+CREATE INDEX IF NOT EXISTS idx_findings_last_seen ON findings(last_seen_review_id);
+CREATE TABLE IF NOT EXISTS review_events (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	review_id  INTEGER NOT NULL DEFAULT 0,
+	type       TEXT    NOT NULL,
+	payload    TEXT    NOT NULL DEFAULT '{}',
+	created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_events_review ON review_events(review_id, id DESC);
+CREATE TABLE IF NOT EXISTS waivers (
+	fingerprint TEXT PRIMARY KEY,
+	reason      TEXT NOT NULL DEFAULT '',
+	created_by  TEXT NOT NULL DEFAULT '',
+	expires_at  TEXT NOT NULL DEFAULT '',
+	created_at  TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS findings_fingerprint_length
+BEFORE INSERT ON findings
+WHEN length(NEW.fingerprint) > 256
+BEGIN
+	SELECT RAISE(ABORT, 'invalid finding fingerprint');
+END;
+`
+
 // schemaMigrations is the ordered list of versioned schema changes applied
 // after the base reviews/settings schema.
 var schemaMigrations = []schemaMigration{
 	{version: findingsMigrationVersion, name: "findings_lifecycle", ddl: findingsDDL},
+	{version: reviewLifecycleMigrationVersion, name: "review_lifecycle", ddl: reviewLifecycleDDL},
 }
 
 // applyMigrations runs every schema migration the database has not recorded
@@ -220,6 +280,7 @@ func (s *Store) RecordRound(ctx context.Context, repo string, pr int, headSHA st
 		return nil, errors.New("record findings: pull request number must be positive")
 	}
 	now := time.Now().UTC()
+	reviewID := s.reviewIDForHead(ctx, repo, pr, headSHA)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -242,14 +303,21 @@ func (s *Store) RecordRound(ctx context.Context, repo string, pr int, headSHA st
 			continue
 		}
 		active[fp] = true
-		state, kind, err := upsertFinding(ctx, tx, repo, pr, headSHA, u, now)
+		w, err := upsertFinding(ctx, tx, repo, pr, headSHA, reviewID, u, now)
 		if err != nil {
 			return nil, err
 		}
-		if err := insertFindingEvent(ctx, tx, state, kind, "", "", headSHA, now); err != nil {
+		kind := EventCarried
+		switch {
+		case w.Created:
+			kind = EventOpened
+		case w.Previous == FindingResolved:
+			kind = EventReopened
+		}
+		if err := insertFindingEvent(ctx, tx, w.State, kind, "", "", headSHA, now); err != nil {
 			return nil, err
 		}
-		out.Findings = append(out.Findings, state)
+		out.Findings = append(out.Findings, w.State)
 	}
 
 	open, err := findingsByStatus(ctx, tx, repo, pr, FindingOpen)
@@ -261,10 +329,12 @@ func (s *Store) RecordRound(ctx context.Context, repo string, pr int, headSHA st
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE findings SET status = ? WHERE id = ?`, string(FindingResolved), st.ID); err != nil {
+			`UPDATE findings SET status = ?, resolved_review_id = ?, updated_at = ? WHERE id = ?`,
+			string(FindingResolved), reviewID, now.Format(time.RFC3339), st.ID); err != nil {
 			return nil, fmt.Errorf("resolve finding %d: %w", st.ID, err)
 		}
 		st.Status = FindingResolved
+		st.ResolvedReviewID = reviewID
 		if err := insertFindingEvent(ctx, tx, st, EventResolved, "", "", headSHA, now); err != nil {
 			return nil, err
 		}
@@ -278,65 +348,164 @@ func (s *Store) RecordRound(ctx context.Context, repo string, pr int, headSHA st
 	return out, nil
 }
 
-// upsertFinding writes one observed finding and reports which lifecycle event
-// the write represents.
-func upsertFinding(ctx context.Context, tx *sql.Tx, repo string, pr int, headSHA string, u FindingUpdate, now time.Time) (FindingState, string, error) {
+// findingWrite is the outcome of writing one observed finding. The caller maps
+// Created/Previous onto its own event vocabulary.
+type findingWrite struct {
+	State    FindingState
+	Created  bool
+	Previous FindingStatus
+}
+
+// waiverRow is one persisted waiver as read from the waivers table.
+type waiverRow struct {
+	Fingerprint string
+	Reason      string
+	CreatedBy   string
+	ExpiresAt   string
+	CreatedAt   string
+}
+
+// active reports whether the waiver still applies at now. An empty expiry
+// means the waiver never expires.
+func (w waiverRow) active(now time.Time) bool {
+	if strings.TrimSpace(w.ExpiresAt) == "" {
+		return true
+	}
+	expires, err := time.Parse(time.RFC3339, w.ExpiresAt)
+	if err != nil {
+		// An unparseable expiry must not silently waive forever: fail closed
+		// and let the finding block again.
+		return false
+	}
+	return now.Before(expires)
+}
+
+// querier is the read/write surface shared by *sql.DB and *sql.Tx, so the
+// waiver helpers work both inside a round transaction and on their own.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// loadWaivers reads every waiver keyed by fingerprint. The table is small and
+// a review round needs all of them, so one query beats a lookup per finding.
+func loadWaivers(ctx context.Context, q querier) (map[string]waiverRow, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT fingerprint, reason, created_by, expires_at, created_at FROM waivers`)
+	if err != nil {
+		return nil, fmt.Errorf("load waivers: %w", err)
+	}
+	defer rows.Close()
+
+	out := map[string]waiverRow{}
+	for rows.Next() {
+		var w waiverRow
+		if err := rows.Scan(&w.Fingerprint, &w.Reason, &w.CreatedBy, &w.ExpiresAt, &w.CreatedAt); err != nil {
+			return nil, fmt.Errorf("load waivers: %w", err)
+		}
+		out[w.Fingerprint] = w
+	}
+	return out, rows.Err()
+}
+
+// upsertFinding writes one observed finding and reports whether it created or
+// updated a row. A fingerprint covered by an active waiver is stored as waived
+// even when a review still reports it; a row whose only waiver has expired is
+// reopened so it blocks again.
+func upsertFinding(ctx context.Context, tx *sql.Tx, repo string, pr int, headSHA string, reviewID int64, u FindingUpdate, now time.Time) (findingWrite, error) {
 	fp := strings.TrimSpace(u.Fingerprint)
 	previous, err := findingByFingerprint(ctx, tx, repo, pr, fp)
 	if err != nil {
-		return FindingState{}, "", err
+		return findingWrite{}, err
+	}
+	waivers, err := loadWaivers(ctx, tx)
+	if err != nil {
+		return findingWrite{}, err
 	}
 
 	stamp := now.Format(time.RFC3339)
-	kind := EventOpened
-	status := string(FindingOpen)
-	if previous != nil {
-		status = string(previous.Status)
-		switch previous.Status {
-		case FindingResolved:
-			// The defect came back: reopen it rather than inventing a second row.
-			status = string(FindingOpen)
-			kind = EventReopened
-		case FindingWaived:
-			// A waiver outlives rounds: the maintainer accepted this defect.
-			status = string(FindingWaived)
-			kind = EventCarried
-		default:
-			kind = EventCarried
+	status := FindingOpen
+	waivedBy, waivedAt, reason := "", "", ""
+	if w, ok := waivers[fp]; ok {
+		if w.active(now) {
+			status = FindingWaived
+			waivedBy = w.CreatedBy
+			waivedAt = w.CreatedAt
+			reason = w.Reason
 		}
+	} else if previous != nil && previous.Status == FindingWaived {
+		// A waiver recorded through the command path has no waivers row; it is
+		// a durable acceptance and must survive later rounds.
+		status = FindingWaived
+		waivedBy = previous.WaivedBy
+		waivedAt = formatTime(previous.WaivedAt)
+		reason = previous.WaiverReason
 	}
 
+	path := strings.TrimSpace(u.File)
 	if previous == nil {
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO findings (fingerprint, repo, pr, file, line, severity, category, title, status,
-	first_seen_sha, last_seen_sha, first_seen_at, last_seen_at, rounds)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-			fp, repo, pr, strings.TrimSpace(u.File), u.Line, string(u.Severity),
-			strings.TrimSpace(u.Category), strings.TrimSpace(u.Title), status,
-			headSHA, headSHA, stamp, stamp); err != nil {
-			return FindingState{}, "", fmt.Errorf("insert finding %s: %w", fp, err)
+INSERT INTO findings (fingerprint, repo, pr, file, path, line, severity, category, title,
+	body, evidence, status, waived_by, waived_at, waiver_reason, review_id,
+	first_seen_sha, last_seen_sha, first_seen_review_id, last_seen_review_id,
+	first_seen_at, last_seen_at, created_at, updated_at, rounds)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+			fp, repo, pr, path, path, u.Line, string(u.Severity),
+			strings.TrimSpace(u.Category), strings.TrimSpace(u.Title),
+			u.Body, u.Evidence, string(status), waivedBy, waivedAt, reason, reviewID,
+			headSHA, headSHA, reviewID, reviewID, stamp, stamp, stamp, stamp); err != nil {
+			return findingWrite{}, fmt.Errorf("insert finding %s: %w", fp, err)
 		}
 	} else {
 		if _, err := tx.ExecContext(ctx, `
 UPDATE findings
-SET file = ?, line = ?, severity = ?, category = ?, title = ?, status = ?,
-	last_seen_sha = ?, last_seen_at = ?, rounds = rounds + 1
+SET file = ?, path = ?, line = ?, severity = ?, category = ?, title = ?, body = ?,
+	evidence = ?, status = ?, waived_by = ?, waived_at = ?, waiver_reason = ?,
+	review_id = ?, last_seen_sha = ?, last_seen_review_id = ?, last_seen_at = ?,
+	updated_at = ?, rounds = rounds + 1
 WHERE id = ?`,
-			strings.TrimSpace(u.File), u.Line, string(u.Severity),
-			strings.TrimSpace(u.Category), strings.TrimSpace(u.Title), status,
-			headSHA, stamp, previous.ID); err != nil {
-			return FindingState{}, "", fmt.Errorf("update finding %s: %w", fp, err)
+			path, path, u.Line, string(u.Severity), strings.TrimSpace(u.Category),
+			strings.TrimSpace(u.Title), u.Body, u.Evidence, string(status),
+			waivedBy, waivedAt, reason, reviewID, headSHA, reviewID, stamp, stamp,
+			previous.ID); err != nil {
+			return findingWrite{}, fmt.Errorf("update finding %s: %w", fp, err)
 		}
 	}
 
 	state, err := findingByFingerprint(ctx, tx, repo, pr, fp)
 	if err != nil {
-		return FindingState{}, "", err
+		return findingWrite{}, err
 	}
 	if state == nil {
-		return FindingState{}, "", fmt.Errorf("finding %s vanished after write", fp)
+		return findingWrite{}, fmt.Errorf("finding %s vanished after write", fp)
 	}
-	return *state, kind, nil
+	w := findingWrite{State: *state, Created: previous == nil}
+	if previous != nil {
+		w.Previous = previous.Status
+	}
+	return w, nil
+}
+
+// formatTime renders a time as the RFC3339 text the schema stores. A zero
+// time becomes the empty string so "never" round-trips.
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// reviewIDForHead resolves the review row a legacy RecordRound call belongs to.
+// A database with no matching row returns 0; lifecycle writes then stay
+// PR-scoped but unlinked, which is what the pre-R8a callers expect.
+func (s *Store) reviewIDForHead(ctx context.Context, repo string, pr int, headSHA string) int64 {
+	var id int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM reviews WHERE repo = ? AND pr = ? AND head_sha = ?`, repo, pr, headSHA).Scan(&id); err != nil {
+		return 0
+	}
+	return id
 }
 
 // insertFindingEvent appends one audit-trail row.
@@ -352,23 +521,31 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 }
 
 // findingColumns is the projection every finding read uses.
-const findingColumns = `id, fingerprint, repo, pr, file, line, severity, category, title,
-	status, waived_by, waived_at, waiver_reason, first_seen_sha, last_seen_sha,
-	first_seen_at, last_seen_at, rounds`
+const findingColumns = `id, fingerprint, repo, pr, file, path, line, severity, category, title,
+	body, evidence, status, waived_by, waived_at, waiver_reason, review_id,
+	first_seen_sha, last_seen_sha, first_seen_review_id, last_seen_review_id,
+	resolved_review_id, first_seen_at, last_seen_at, created_at, updated_at, rounds`
 
 func scanFinding(row scanner) (*FindingState, error) {
 	var st FindingState
-	var status, waivedAt, firstSeenAt, lastSeenAt string
-	if err := row.Scan(&st.ID, &st.Fingerprint, &st.Repo, &st.PR, &st.File, &st.Line,
-		&st.Severity, &st.Category, &st.Title, &status, &st.WaivedBy, &waivedAt,
-		&st.WaiverReason, &st.FirstSeenSHA, &st.LastSeenSHA, &firstSeenAt,
-		&lastSeenAt, &st.Rounds); err != nil {
+	var status, waivedAt, firstSeenAt, lastSeenAt, createdAt, updatedAt string
+	if err := row.Scan(&st.ID, &st.Fingerprint, &st.Repo, &st.PR, &st.File, &st.Path,
+		&st.Line, &st.Severity, &st.Category, &st.Title, &st.Body, &st.Evidence,
+		&status, &st.WaivedBy, &waivedAt, &st.WaiverReason, &st.ReviewID,
+		&st.FirstSeenSHA, &st.LastSeenSHA, &st.FirstSeenReviewID,
+		&st.LastSeenReviewID, &st.ResolvedReviewID, &firstSeenAt, &lastSeenAt,
+		&createdAt, &updatedAt, &st.Rounds); err != nil {
 		return nil, err
 	}
 	st.Status = FindingStatus(status)
 	st.WaivedAt, _ = time.Parse(time.RFC3339, waivedAt)
 	st.FirstSeenAt, _ = time.Parse(time.RFC3339, firstSeenAt)
 	st.LastSeenAt, _ = time.Parse(time.RFC3339, lastSeenAt)
+	st.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+	st.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
+	if st.Path == "" {
+		st.Path = st.File
+	}
 	return &st, nil
 }
 
@@ -500,14 +677,30 @@ func (s *Store) WaivedFindings(ctx context.Context, repo string, pr int) ([]Find
 
 // WaivedFingerprints maps every waived fingerprint on a pull request to the
 // login that waived it. This is the shape the verdict needs: a finding whose
-// fingerprint is present here must not block.
+// fingerprint is present here must not block. A finding whose waiver has
+// expired is omitted, so it blocks again without waiting for a new round.
 func (s *Store) WaivedFingerprints(ctx context.Context, repo string, pr int) (map[string]string, error) {
 	waived, err := s.WaivedFindings(ctx, repo, pr)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(waived))
+	rows, err := loadWaivers(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	out := make(map[string]string, len(waived)+len(rows))
+	// An active waiver applies even before a review has observed the finding,
+	// so a maintainer can accept a fingerprint ahead of the next round.
+	for fp, w := range rows {
+		if w.active(now) {
+			out[fp] = w.CreatedBy
+		}
+	}
 	for _, st := range waived {
+		if w, ok := rows[st.Fingerprint]; ok && !w.active(now) {
+			continue
+		}
 		out[st.Fingerprint] = st.WaivedBy
 	}
 	return out, nil

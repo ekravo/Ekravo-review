@@ -844,6 +844,25 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 		s.handleReviewTrigger(w, r, n)
 		return
 	}
+	// GET /api/reviews/{id}/findings and /events expose the durable lifecycle
+	// and audit trail rather than the prose blob on the review row.
+	if idRaw, sub, ok := strings.Cut(raw, "/"); ok {
+		n, err := strconv.ParseInt(idRaw, 10, 64)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid review id"})
+			return
+		}
+		switch sub {
+		case "findings":
+			s.handleReviewFindings(w, r, n)
+			return
+		case "events":
+			s.handleReviewEvents(w, r, n)
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid review id"})
@@ -863,13 +882,86 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 
 	findings := findingsOf(s, rv)
 	status, coverage, machine := machinePayload(rv)
+	counts, err := s.store.FindingCountsByReview(r.Context(), rv.ID)
+	if err != nil {
+		s.log.Warn("dashboard finding counts failed", "review", rv.ID, "err", err)
+		counts = map[string]int{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"review":   rv,
-		"findings": findings,
-		"status":   status,
-		"coverage": coverage,
-		"machine":  machine,
+		"review":         rv,
+		"findings":       findings,
+		"finding_counts": counts,
+		"status":         status,
+		"coverage":       coverage,
+		"machine":        machine,
 	})
+}
+
+// handleReviewFindings serves GET /api/reviews/{id}/findings. The optional
+// status query parameter filters the lifecycle rows to open, resolved, or
+// waived; counts always describe the whole review so a filtered view still
+// shows the totals.
+func (s *Server) handleReviewFindings(w http.ResponseWriter, r *http.Request, reviewID int64) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if _, found, err := s.store.ReviewByID(r.Context(), reviewID); err != nil {
+		s.log.Error("dashboard review lookup failed", "review", reviewID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "review failed"})
+		return
+	} else if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	findings, err := s.store.FindingsByReview(r.Context(), reviewID, status)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid status"})
+		return
+	}
+	counts, err := s.store.FindingCountsByReview(r.Context(), reviewID)
+	if err != nil {
+		s.log.Warn("dashboard finding counts failed", "review", reviewID, "err", err)
+		counts = map[string]int{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"review_id": reviewID,
+		"findings":  findings,
+		"counts":    counts,
+	})
+}
+
+// handleReviewEvents serves GET /api/reviews/{id}/events, the review-scoped
+// audit trail (finding created/updated/resolved/waived/reopened).
+func (s *Server) handleReviewEvents(w http.ResponseWriter, r *http.Request, reviewID int64) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if _, found, err := s.store.ReviewByID(r.Context(), reviewID); err != nil {
+		s.log.Error("dashboard review lookup failed", "review", reviewID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "review failed"})
+		return
+	} else if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+
+	limit := 100
+	if n, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit"))); err == nil && n > 0 {
+		limit = n
+	}
+	events, err := s.store.ReviewEvents(r.Context(), reviewID, limit)
+	if err != nil {
+		s.log.Error("dashboard review events failed", "review", reviewID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "events failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"review_id": reviewID, "events": events})
 }
 
 func (s *Server) handleRepos(w http.ResponseWriter, r *http.Request) {
@@ -910,6 +1002,8 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/reviews", s.protect(s.handleReviews))
 	mux.HandleFunc("/api/reviews/", s.protect(s.handleReview))
 	mux.HandleFunc("/api/review", s.protect(s.handleReviewCreate))
+	mux.HandleFunc("/api/waivers", s.protect(s.handleWaivers))
+	mux.HandleFunc("/api/waivers/", s.protect(s.handleWaiver))
 	mux.HandleFunc("/api/repos", s.protect(s.handleRepos))
 	mux.HandleFunc("/api/runtime", s.protect(s.handleRuntime))
 	s.registerWatch(mux)

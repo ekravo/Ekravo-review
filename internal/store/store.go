@@ -382,6 +382,13 @@ ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("save review: %w", err)
 	}
+	// Return the row id so the caller can attach the durable lifecycle records
+	// to this exact review instead of guessing from (repo, pr, head_sha).
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM reviews WHERE repo = ? AND pr = ? AND head_sha = ?`,
+		r.Repo, r.PR, r.HeadSHA).Scan(&r.ID); err != nil {
+		return fmt.Errorf("save review: read id: %w", err)
+	}
 	return nil
 }
 

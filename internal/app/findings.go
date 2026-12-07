@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -15,6 +16,19 @@ import (
 func findingUpdates(findings []review.Finding) []store.FindingUpdate {
 	out := make([]store.FindingUpdate, 0, len(findings))
 	for _, f := range findings {
+		body := strings.TrimSpace(f.Detail)
+		if fix := strings.TrimSpace(f.Fix); fix != "" {
+			if body != "" {
+				body += "\n\n"
+			}
+			body += "Fix: " + fix
+		}
+		evidence := strings.TrimSpace(f.EvidenceNote)
+		if f.Evidence != nil {
+			if raw, err := json.Marshal(f.Evidence); err == nil {
+				evidence = string(raw)
+			}
+		}
 		out = append(out, store.FindingUpdate{
 			Fingerprint: f.Fingerprint(),
 			File:        f.File,
@@ -22,6 +36,8 @@ func findingUpdates(findings []review.Finding) []store.FindingUpdate {
 			Severity:    string(f.Severity),
 			Category:    f.Category,
 			Title:       f.Title,
+			Body:        body,
+			Evidence:    evidence,
 		})
 	}
 	return out
@@ -45,15 +61,18 @@ func (a *App) applyStoredWaivers(ctx context.Context, repo string, number int, f
 // recordFindingRound persists the durable lifecycle record for one review
 // round. The JSON blob on the reviews row stays authoritative for display; a
 // failure here is logged, not fatal, because the review itself already posted.
-func (a *App) recordFindingRound(ctx context.Context, repo string, number int, headSHA string, findings []review.Finding) {
-	res, err := a.st.RecordRound(ctx, repo, number, headSHA, findingUpdates(findings))
+// A single unusable finding is reported but never discards the rest of the
+// round: the store writes each finding independently.
+func (a *App) recordFindingRound(ctx context.Context, reviewID int64, repo string, number int, headSHA string, findings []review.Finding) {
+	res, err := a.st.SaveReviewFindings(ctx, reviewID, repo, number, headSHA, findingUpdates(findings))
 	if err != nil {
-		a.log.Warn("could not record finding lifecycle",
-			"repo", repo, "pr", number, "err", err)
-		return
+		a.log.Warn("could not record every finding; the rest were kept",
+			"repo", repo, "pr", number, "review", reviewID, "err", err)
 	}
-	a.log.Debug("finding lifecycle recorded",
-		"repo", repo, "pr", number, "observed", len(res.Findings), "resolved", len(res.Resolved))
+	if res != nil {
+		a.log.Debug("finding lifecycle recorded",
+			"repo", repo, "pr", number, "observed", len(res.Findings), "resolved", len(res.Resolved))
+	}
 }
 
 // waiveFinding implements `@bot waive <id> [reason]`. The id is either the

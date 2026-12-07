@@ -969,7 +969,7 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	}
 
 	findingsJSON, _ := json.Marshal(findings)
-	if err := a.st.SaveReview(ctx, &store.Review{
+	saved := &store.Review{
 		Repo: repo, PR: number, Title: pr.Title, URL: pr.HTMLURL,
 		HeadSHA: pr.Head.SHA, ReviewID: reviewID, State: "open",
 		Verdict: verdict.Decision, Findings: len(findings), Model: modelUsed,
@@ -978,13 +978,14 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		ContextFiles: contextFiles, ContextChars: contextChars, ContextMS: contextMS,
 		Files: len(parsed), Additions: additionsOf(parsed), Deletions: deletionsOf(parsed),
 		MachineJSON: string(review.MachineJSON(summaryIn)),
-	}); err != nil {
+	}
+	if err := a.st.SaveReview(ctx, saved); err != nil {
 		return err
 	}
 
 	// The JSON blob above is the compatibility record; the lifecycle tables are
-	// the durable per-finding history keyed by fingerprint.
-	a.recordFindingRound(ctx, repo, number, pr.Head.SHA, findings)
+	// the durable per-finding history keyed by fingerprint and review id.
+	a.recordFindingRound(ctx, saved.ID, repo, number, pr.Head.SHA, findings)
 
 	if a.maybeAutoMerge(ctx, repo, pr, verdict, partial) {
 		if err := a.st.MarkMerged(ctx, repo, number, pr.Head.SHA); err != nil {

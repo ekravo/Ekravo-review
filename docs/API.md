@@ -169,17 +169,85 @@ One review and its findings. `400` for a non-positive id, `404` when not found.
 {
   "review":   { /* review object */ },
   "findings": [ /* finding objects */ ],
+  "finding_counts": { "open": 2, "resolved": 1, "waived": 0 },
   "status":   "action_required",
   "coverage": { /* machine coverage object */ },
   "machine":  { /* the machine block, see AGENT_LOOP.md */ }
 }
 ```
 
-`machine` is the exact JSON object the bot embedded in the posted review body
-(schema, status, verdict, counts, coverage, and findings with their stable `id`
-and `blocking` flag). `status` and `coverage` are the same values lifted to the
-top level for a caller that only needs the gate. See
+`findings` is the prose blob stored with the review. `finding_counts` is the
+durable lifecycle totals for the findings this review first saw, last saw, or
+resolved. `machine` is the exact JSON object the bot embedded in the posted
+review body (schema, status, verdict, counts, coverage, and findings with their
+stable `id` and `blocking` flag). `status` and `coverage` are the same values
+lifted to the top level for a caller that only needs the gate. See
 [AGENT_LOOP.md](AGENT_LOOP.md) for the status values.
+
+### `GET /api/reviews/{id}/findings`
+
+The durable per-finding lifecycle for one review. Unlike the prose blob above,
+this is one row per fingerprint across review rounds, so a finding that moved
+to a shifted line keeps one row. Query parameter `status` filters to `open`,
+`resolved`, or `waived`; an unknown value is `400`. An unknown review is `404`.
+
+```json
+{
+  "review_id": 12,
+  "findings": [
+    { "id": 3, "fingerprint": "fp-…", "repo": "owner/repo", "pr": 42,
+      "path": "app/main.go", "line": 12, "severity": "high",
+      "category": "bug", "title": "Nil dereference", "body": "…",
+      "status": "open", "review_id": 12,
+      "first_seen_review_id": 9, "last_seen_review_id": 12,
+      "resolved_review_id": 0, "rounds": 2,
+      "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02T04:05:06Z" }
+  ],
+  "counts": { "open": 1, "resolved": 0, "waived": 0 }
+}
+```
+
+`counts` always describes the whole review, even when `status` filters the list.
+`resolved_review_id` is the review that stopped reporting the finding.
+
+### `GET /api/reviews/{id}/events`
+
+The review-scoped audit trail, newest first. `limit` is 1-500 (default 100).
+Event types are `finding_created`, `finding_updated`, `finding_resolved`,
+`finding_waived`, and `finding_reopened`. An unknown review is `404`.
+
+```json
+{
+  "review_id": 12,
+  "events": [
+    { "id": 41, "review_id": 12, "type": "finding_created",
+      "payload": { "fingerprint": "fp-…", "path": "app/main.go",
+                   "line": 12, "status": "open" },
+      "created_at": "2026-01-02T03:04:05Z" }
+  ]
+}
+```
+
+### `POST /api/waivers`
+
+Accepts one finding fingerprint so it no longer blocks the verdict or an
+auto-merge. A matching finding is stored as `waived`; a waiver that exists
+before the next review also applies to the finding that review reports.
+
+```json
+{ "fingerprint": "fp-…", "reason": "accepted risk",
+  "created_by": "maint", "expires_at": "2026-06-01T00:00:00Z" }
+```
+
+`fingerprint` is required. `expires_at` is optional RFC3339; an expired waiver
+is ignored, so the finding blocks again without a new review. `created_by`
+defaults to `unknown`. Answers `201 {"waiver": { … }}`, or `400` for a missing
+fingerprint or malformed expiry.
+
+### `DELETE /api/waivers/{fingerprint}`
+
+Removes a waiver and reopens every finding it was the only acceptance for.
+Answers `200 {"ok":true}`, or `404` when the fingerprint is not waived.
 
 ### `GET /api/repos`
 
@@ -353,6 +421,21 @@ Category is one of `bug`, `security`, `performance`, `quality`, `test`, `docs`.
 The machine-readable block embedded in the posted review body carries a stable
 finding `id` and `blocking` flag; see [AGENT_LOOP.md](AGENT_LOOP.md).
 
+**Lifecycle finding** (`findings` in `/api/reviews/{id}/findings`):
+
+```
+id, fingerprint, repo, pr, path, line, severity, category, title, body,
+evidence, status (open|resolved|waived), waived_by?, waived_at?,
+waiver_reason?, review_id, first_seen_sha?, last_seen_sha?,
+first_seen_review_id, last_seen_review_id, resolved_review_id, rounds,
+created_at, updated_at
+```
+
+One row per `(repo, pr, fingerprint)` across review rounds. A repeated
+fingerprint updates `last_seen_review_id`, `line`, and `body` instead of
+creating a duplicate; a fingerprint absent from a later review of the same pull
+request becomes `resolved`. A waived row is excluded from the blocking verdict.
+
 ## Errors
 
 | Status | When |
@@ -360,7 +443,7 @@ finding `id` and `blocking` flag; see [AGENT_LOOP.md](AGENT_LOOP.md).
 | `400 Bad Request` | Malformed JSON, missing required field, invalid review id or repository name. |
 | `401 Unauthorized` | Protected route without a valid bearer token or session, or a webhook with a bad signature. |
 | `403 Forbidden` | State-changing dashboard request whose `Origin`/`Referer` host differs from the request host, or is `null`/unparseable: `{"error":"cross-origin request refused"}`. |
-| `404 Not Found` | Dashboard disabled, unknown review, or unknown learning id. |
+| `404 Not Found` | Dashboard disabled, unknown review, unknown learning id, or unknown waiver fingerprint. |
 | `405 Method Not Allowed` | Unsupported method; an `Allow` header is sent where relevant. |
 | `429 Too Many Requests` | More than 10 failed `POST /api/session` attempts from one client IP within a minute: `{"error":"too many attempts"}` with `Retry-After: 60`. |
 | `503 Service Unavailable` | Database unavailable (`/api/health`, `/readyz`), dashboard routes with no usable store (`{"error":"store unavailable"}`), session table full, or the webhook queue is full. The webhook sends `Retry-After: 30`. |
