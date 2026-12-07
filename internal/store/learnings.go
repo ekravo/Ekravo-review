@@ -220,14 +220,16 @@ func (s *Store) TouchLearnings(ctx context.Context, ids []int64) {
 	}
 }
 
-// LearningTexts returns enabled instruction strings that apply to at least one
-// changed path. An empty glob applies repo-wide.
-func (s *Store) LearningTexts(ctx context.Context, repo string, paths []string) ([]string, error) {
+// ApplicableLearnings returns the enabled learnings that apply to at least one
+// changed path, newest first and capped at the same eight rules the prompt
+// accepts. Callers use the returned IDs with TouchLearnings so the usage
+// counter reflects the rules actually injected into a review.
+func (s *Store) ApplicableLearnings(ctx context.Context, repo string, paths []string) ([]Learning, error) {
 	list, err := s.ListLearnings(ctx, repo, false)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(list))
+	out := make([]Learning, 0, len(list))
 	for _, l := range list {
 		if l.Text == "" {
 			continue
@@ -235,10 +237,24 @@ func (s *Store) LearningTexts(ctx context.Context, repo string, paths []string) 
 		if l.PathGlob != "" && !matchesAnyGlob(l.PathGlob, paths) {
 			continue
 		}
-		out = append(out, l.Text)
+		out = append(out, l)
 		if len(out) >= 8 {
 			break
 		}
+	}
+	return out, nil
+}
+
+// LearningTexts returns enabled instruction strings that apply to at least one
+// changed path. An empty glob applies repo-wide.
+func (s *Store) LearningTexts(ctx context.Context, repo string, paths []string) ([]string, error) {
+	list, err := s.ApplicableLearnings(ctx, repo, paths)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(list))
+	for _, l := range list {
+		out = append(out, l.Text)
 	}
 	return out, nil
 }

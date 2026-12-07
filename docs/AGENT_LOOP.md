@@ -55,7 +55,11 @@ With `AUTO_APPROVE=true`:
 - `changes` → REQUEST_CHANGES
 
 With `AUTO_APPROVE=false` every event is COMMENT; use the machine block's
-`status` instead of the GitHub review state.
+`status` instead of the GitHub review state. A COMMENT review is not a decision
+in GitHub's model, so branch protection that requires an approving review, and
+any agent that waits for an APPROVE event, will wait forever: gate on `status`
+in the review body, or on the identical `status` and `coverage` fields returned
+by `GET /api/reviews` and `GET /api/reviews/{id}`.
 
 ## Findings
 

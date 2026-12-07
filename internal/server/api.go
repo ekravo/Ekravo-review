@@ -640,7 +640,47 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "store unavailable"})
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
 	q := r.URL.Query()
+
+	// GET /api/reviews?repo=owner/name&pr=42 looks one pull request up by its
+	// natural key, for callers that never saw the numeric review id.
+	if repo, prRaw := strings.TrimSpace(q.Get("repo")), strings.TrimSpace(q.Get("pr")); repo != "" || prRaw != "" {
+		if !config.ValidRepoName(repo) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid repo"})
+			return
+		}
+		n, err := strconv.Atoi(prRaw)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pr"})
+			return
+		}
+		rv, found, err := s.store.LatestReview(r.Context(), repo, n)
+		if err != nil {
+			s.log.Error("dashboard review lookup failed", "repo", repo, "pr", n, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "review failed"})
+			return
+		}
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		status, coverage, machine := machinePayload(rv)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"review":   rv,
+			"findings": findingsOf(s, rv),
+			"severity": rv.MaxSeverity,
+			"status":   status,
+			"coverage": coverage,
+			"machine":  machine,
+		})
+		return
+	}
+
 	limit := 25
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 100 {
 		limit = n
@@ -684,7 +724,10 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 	for _, rv := range reviews {
 		// max_severity is precomputed on write, so the list never reads the
 		// findings blob for any row.
-		items = append(items, reviewListItem{Review: rv, Severity: rv.MaxSeverity})
+		status, coverage, _ := machinePayload(&rv)
+		items = append(items, reviewListItem{
+			Review: rv, Severity: rv.MaxSeverity, Status: status, Coverage: coverage,
+		})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -697,11 +740,79 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// reviewListItem adds the worst finding severity to the list payload so the
-// dashboard can rank reviews without fetching every finding.
+// reviewListItem adds the worst finding severity and the machine contract's
+// status/coverage to the list payload so the dashboard can rank and gate
+// reviews without fetching every finding or re-parsing the PR body.
 type reviewListItem struct {
 	store.Review
-	Severity string `json:"severity,omitempty"`
+	Severity string                  `json:"severity,omitempty"`
+	Status   string                  `json:"status,omitempty"`
+	Coverage *review.MachineCoverage `json:"coverage,omitempty"`
+}
+
+// findingsOf decodes a stored review's findings blob. A corrupt blob yields an
+// empty list rather than an error: the review itself is still worth showing.
+func findingsOf(s *Server, rv *store.Review) []review.Finding {
+	findings := []review.Finding{}
+	if strings.TrimSpace(rv.FindingsJSON) == "" {
+		return findings
+	}
+	if err := json.Unmarshal([]byte(rv.FindingsJSON), &findings); err != nil {
+		s.log.Warn("stored findings are not readable", "review", rv.ID, "err", err)
+		return []review.Finding{}
+	}
+	return findings
+}
+
+// machinePayload returns the status, coverage, and raw machine object for a
+// stored review. Rows written before the machine contract was persisted get a
+// minimal object derived from the verdict, so every API response carries the
+// same fields an agent gates on.
+func machinePayload(rv *store.Review) (string, *review.MachineCoverage, json.RawMessage) {
+	if raw := json.RawMessage(rv.MachineJSON); len(raw) > 0 {
+		var m review.MachineReview
+		if err := json.Unmarshal(raw, &m); err == nil {
+			coverage := m.Coverage
+			return string(m.Status), &coverage, raw
+		}
+	}
+
+	status := statusFromVerdict(rv.Verdict)
+	coverage := &review.MachineCoverage{
+		Complete: status == string(review.StatusPass) ||
+			status == string(review.StatusPassSuggestions) ||
+			status == string(review.StatusActionRequired),
+	}
+	m := review.MachineReview{
+		Schema:   review.MachineBlockVersion,
+		PR:       rv.PR,
+		Repo:     rv.Repo,
+		HeadSHA:  rv.HeadSHA,
+		Status:   review.MachineStatus(status),
+		Verdict:  rv.Verdict,
+		Coverage: *coverage,
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return status, coverage, nil
+	}
+	return status, coverage, raw
+}
+
+// statusFromVerdict maps a stored verdict to the machine status for legacy rows
+// that predate machine-contract persistence. An unknown verdict is incomplete,
+// not a pass, so a reader never treats missing data as green.
+func statusFromVerdict(verdict string) string {
+	switch verdict {
+	case "approve":
+		return string(review.StatusPass)
+	case "suggestions":
+		return string(review.StatusPassSuggestions)
+	case "changes":
+		return string(review.StatusActionRequired)
+	default:
+		return string(review.StatusIncomplete)
+	}
 }
 
 func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
@@ -737,14 +848,15 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	findings := []review.Finding{}
-	if strings.TrimSpace(rv.FindingsJSON) != "" {
-		if err := json.Unmarshal([]byte(rv.FindingsJSON), &findings); err != nil {
-			s.log.Warn("stored findings are not readable", "review", id, "err", err)
-			findings = []review.Finding{}
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"review": rv, "findings": findings})
+	findings := findingsOf(s, rv)
+	status, coverage, machine := machinePayload(rv)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"review":   rv,
+		"findings": findings,
+		"status":   status,
+		"coverage": coverage,
+		"machine":  machine,
+	})
 }
 
 func (s *Server) handleRepos(w http.ResponseWriter, r *http.Request) {

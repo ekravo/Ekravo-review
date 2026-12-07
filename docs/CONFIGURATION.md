@@ -76,7 +76,7 @@ server. GitHub Enterprise Server normally serves the API at
 |---|---|---|
 | `BOT_HANDLE` | `ekravo-review` | The App's username, used to parse `@handle` commands. |
 | `REPO_URL` | `https://github.com/ekravo/Ekravo-review` | Shown in review footers. |
-| `AUTO_APPROVE` | `false` | Submit `APPROVE`/`REQUEST_CHANGES` instead of `COMMENT`. |
+| `AUTO_APPROVE` | `false` | Submit `APPROVE`/`REQUEST_CHANGES` instead of `COMMENT`. With `false` every review is a `COMMENT`, so an automated consumer must gate on the machine block's `status` (or the `status` field of `/api/reviews`) instead of the GitHub review state. See [AGENT_LOOP.md](AGENT_LOOP.md#verdicts-and-github-review-events). |
 | `AUTO_MERGE` | `false` | Merge a PR only when the review approves it and GitHub reports the commit mergeable and clean. |
 | `AUTO_MERGE_METHOD` | `merge` | `merge`, `squash`, or `rebase`. |
 | `SKIP_DRAFT_PRS` | `true` | Skip draft pull requests. |

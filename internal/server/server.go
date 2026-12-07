@@ -151,6 +151,16 @@ type Metrics struct {
 	LLMCalls    atomic.Int64
 	RateLimited atomic.Int64
 	Triggered   atomic.Int64
+
+	// Review duration is a histogram with fixed Prometheus buckets.
+	durationMu      sync.Mutex
+	durationBuckets [reviewDurationBucketCount]int64
+	durationSum     float64
+	durationCount   int64
+
+	// Findings are counted by the (severity, category) label pair.
+	findingsMu sync.Mutex
+	findings   map[string]int64
 }
 
 // Handlers are the callbacks invoked for accepted deliveries.
@@ -163,7 +173,10 @@ type Handlers struct {
 	// TriggerReview enqueues a review requested from the dashboard. It returns
 	// ErrQueueFull when the worker queue cannot accept it.
 	TriggerReview func(ctx context.Context, repo string, number int) error
-	Store         *store.Store
+	// QueueDepth reports how many reviews are queued or running. The metrics
+	// endpoint exports it as a gauge; nil reports zero.
+	QueueDepth func() int
+	Store      *store.Store
 }
 
 // CommandSender identifies the author of a command comment so the app can
@@ -341,6 +354,17 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	write("ekravo_review_llm_calls_total", "LLM requests issued.", s.metrics.LLMCalls.Load())
 	write("ekravo_review_rate_limited_total", "Requests refused by the per-caller rate limiter.", s.metrics.RateLimited.Load())
 	write("ekravo_review_triggered_total", "Reviews requested from the dashboard.", s.metrics.Triggered.Load())
+
+	s.metrics.writeDuration(w)
+	s.metrics.writeFindings(w)
+
+	depth := 0
+	if s.handlers.QueueDepth != nil {
+		depth = s.handlers.QueueDepth()
+	}
+	fmt.Fprintf(w, "# HELP ekravo_review_queue_depth Reviews queued or running.\n")
+	fmt.Fprintf(w, "# TYPE ekravo_review_queue_depth gauge\n")
+	fmt.Fprintf(w, "ekravo_review_queue_depth %d\n", depth)
 }
 
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {

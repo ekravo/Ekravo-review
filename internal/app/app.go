@@ -252,6 +252,7 @@ func (a *App) Run(ctx context.Context) error {
 		},
 		Ready:          func(ctx context.Context) error { return a.st.Ping(ctx) },
 		AvailableRepos: a.gh.ListRepos,
+		QueueDepth:     a.pool.Inflight,
 		TriggerReview: func(ctx context.Context, repo string, number int) error {
 			if !a.watching(ctx, repo) {
 				return fmt.Errorf("repository %s is not watched", repo)
@@ -690,9 +691,12 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	if already && !force {
 		return nil
 	}
+	if a.metrics != nil {
+		defer func() { a.metrics.ObserveReviewDuration(time.Since(started)) }()
+	}
 
 	rc := a.repoConfig(ctx, repo)
-	prior := a.loadPrior(ctx, repo, number)
+	prior := a.loadPrior(ctx, repo, number, pr.Head.SHA)
 	files, incremental, since, err := a.diffFor(ctx, repo, pr, force, prior)
 	if err != nil {
 		return err
@@ -721,6 +725,7 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		}
 		return a.st.SaveReview(ctx, &store.Review{
 			Repo: repo, PR: number, HeadSHA: pr.Head.SHA, Verdict: "skipped",
+			MachineJSON: string(incompleteJSON(number, repo, reason)),
 		})
 	}
 
@@ -740,8 +745,17 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		for _, f := range parsed {
 			paths = append(paths, f.Path)
 		}
-		if learned, lerr := a.st.LearningTexts(ctx, repo, paths); lerr == nil {
-			system = review.SystemPromptWithLearnings(rc, learned)
+		if learned, lerr := a.st.ApplicableLearnings(ctx, repo, paths); lerr == nil {
+			texts := make([]string, 0, len(learned))
+			ids := make([]int64, 0, len(learned))
+			for _, l := range learned {
+				texts = append(texts, l.Text)
+				ids = append(ids, l.ID)
+			}
+			system = review.SystemPromptWithLearnings(rc, texts)
+			// Record which rules were actually injected so the dashboard's
+			// hits column is not a permanently dead counter.
+			a.st.TouchLearnings(ctx, ids)
 		} else {
 			a.log.Debug("could not load learnings", "repo", repo, "err", lerr)
 		}
@@ -870,13 +884,18 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	})
 
 	verdict := review.Decide(findings, rc.BlockOn)
+	if a.metrics != nil {
+		for _, f := range findings {
+			a.metrics.ObserveFinding(string(f.Severity), f.Category)
+		}
+	}
 
 	// Carried findings anchor to the previous head, so their lines are not in
 	// this incremental diff and an inline comment would 422. They must not
 	// consume the inline budget either, so the count matches what GitHub shows.
 	comments := inlineComments(findings)
 
-	summary := review.Summary(review.SummaryInput{
+	summaryIn := review.SummaryInput{
 		Meta:           meta,
 		Findings:       findings,
 		Verdict:        verdict,
@@ -895,7 +914,8 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		Duration:       time.Since(started),
 		RepoURL:        a.cfg.Bot.RepoURL,
 		Now:            started,
-	})
+	}
+	summary := review.Summary(summaryIn)
 	if len(summary) > maxBodyChars {
 		summary = clampBody(summary)
 	}
@@ -917,6 +937,7 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		PromptTokens: promptTokens, CompletionTokens: completionTokens,
 		ContextFiles: contextFiles, ContextChars: contextChars, ContextMS: contextMS,
 		Files: len(parsed), Additions: additionsOf(parsed), Deletions: deletionsOf(parsed),
+		MachineJSON: string(review.MachineJSON(summaryIn)),
 	}); err != nil {
 		return err
 	}
@@ -937,6 +958,16 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		"findings", len(findings), "model", modelUsed,
 		"incremental", incremental, "since", since)
 	return nil
+}
+
+// incompleteJSON marshals the machine contract for a review that covered
+// nothing so the dashboard can expose the same status the PR body carries.
+func incompleteJSON(pr int, repo, reason string) []byte {
+	data, err := json.Marshal(review.IncompleteMachine(pr, repo, reason))
+	if err != nil {
+		return nil
+	}
+	return data
 }
 
 // reportReviewFailure makes an incomplete review visible on the pull request
@@ -1183,7 +1214,7 @@ func (a *App) deletePrevious(ctx context.Context, repo string, pr *githubx.PullR
 // prior may be nil; it is the already-loaded previous review record.
 func (a *App) diffFor(ctx context.Context, repo string, pr *githubx.PullRequest, force bool, prior *store.Review) ([]githubx.ChangedFile, bool, string, error) {
 	if prior == nil {
-		prior = a.loadPrior(ctx, repo, pr.Number)
+		prior = a.loadPrior(ctx, repo, pr.Number, pr.Head.SHA)
 	}
 
 	if prev := prior; !force && prev != nil && prev.HeadSHA != "" && prev.HeadSHA != pr.Head.SHA && a.cfg.Bot.RecheckUpdated {

@@ -47,9 +47,12 @@ type githubStub struct {
 	comments []string
 	merges   int
 	getPRs   int
-	// compare and tree back the incremental-review endpoints.
-	compare []githubx.ChangedFile
-	tree    []string
+	// compare and tree back the incremental-review endpoints. compareStatus is
+	// what GitHub's compare endpoint reports; "ahead" means the old head is an
+	// ancestor of the new one, "diverged" models a force-push.
+	compare       []githubx.ChangedFile
+	compareStatus string
+	tree          []string
 	// rejectReviewComments makes the batch review return 422 when it carries
 	// inline comments, like GitHub does for an anchor outside the diff.
 	rejectReviewComments bool
@@ -84,8 +87,9 @@ func newGitHubStub() *githubStub {
 	pr.User.Login = "dev"
 
 	return &githubStub{
-		pr:      pr,
-		ciState: "success",
+		pr:            pr,
+		ciState:       "success",
+		compareStatus: "ahead",
 		files: []githubx.ChangedFile{{
 			Filename: "changed.go", Status: "modified", Additions: 1,
 			Patch: changedGoPatch,
@@ -139,7 +143,7 @@ func (g *githubStub) handler() http.Handler {
 			}
 			writeJSON(g.files)
 		case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/o/r/compare/"):
-			writeJSON(map[string]any{"files": g.compare})
+			writeJSON(map[string]any{"status": g.compareStatus, "files": g.compare})
 		case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/o/r/git/trees/"):
 			tree := make([]map[string]string, 0, len(g.tree))
 			for _, p := range g.tree {

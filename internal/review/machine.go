@@ -88,6 +88,10 @@ type MachineReview struct {
 	Waived   int              `json:"waived,omitempty"`
 	Coverage MachineCoverage  `json:"coverage"`
 	Findings []MachineFinding `json:"findings"`
+	// Reason explains an incomplete block that was produced without a model
+	// run (empty diff, no reviewable files). It is additive and omitted for a
+	// normal review.
+	Reason string `json:"reason,omitempty"`
 	// ResolvedIDs holds fingerprints (not line-anchored IDs) of prior
 	// findings this round no longer reports.
 	ResolvedIDs []string `json:"resolved_since_last_round,omitempty"`
@@ -112,9 +116,10 @@ func StatusOf(v Verdict, truncated bool, failed int) MachineStatus {
 	}
 }
 
-// MachineBlock renders the hidden JSON comment for a summary. It is placed
-// at the very top of the body so a byte-budget truncation can never cut it.
-func MachineBlock(in SummaryInput) string {
+// BuildMachine assembles the machine contract for a summary. It is exported so
+// the review service can persist exactly what it posts, and the dashboard API
+// can serve the same status, coverage, and findings without re-parsing prose.
+func BuildMachine(in SummaryInput) MachineReview {
 	status := StatusOf(in.Verdict, in.Truncated, in.Failed)
 	m := MachineReview{
 		Schema:   MachineBlockVersion,
@@ -159,7 +164,24 @@ func MachineBlock(in SummaryInput) string {
 			WaivedBy:     f.WaivedBy,
 		})
 	}
-	data, err := json.Marshal(m)
+	return m
+}
+
+// MachineJSON marshals the machine contract for storage. A marshal failure is
+// impossible for the plain struct in practice; callers may treat a nil result
+// as "not recorded" and the API falls back to the stored verdict.
+func MachineJSON(in SummaryInput) []byte {
+	data, err := json.Marshal(BuildMachine(in))
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// MachineBlock renders the hidden JSON comment for a summary. It is placed
+// at the very top of the body so a byte-budget truncation can never cut it.
+func MachineBlock(in SummaryInput) string {
+	data, err := json.Marshal(BuildMachine(in))
 	if err != nil {
 		// Marshal of plain structs cannot fail in practice; fall back to a
 		// minimal error block rather than emitting broken JSON.
@@ -178,18 +200,26 @@ const (
 	ReasonNoReviewableFiles = "no_reviewable_files"
 )
 
+// IncompleteMachine builds the machine contract for a review that ran but
+// covered nothing, so an automated reader sees status "incomplete" with a
+// reason instead of a missing block it would wait on forever.
+func IncompleteMachine(pr int, repo, reason string) MachineReview {
+	return MachineReview{
+		Schema:   MachineBlockVersion,
+		PR:       pr,
+		Repo:     repo,
+		Status:   StatusIncomplete,
+		Reason:   neutralizeTerminator(reason),
+		Coverage: MachineCoverage{},
+	}
+}
+
 // IncompleteBlock renders the machine contract for a review that ran but
 // covered nothing, so an automated reader sees status "incomplete" with a
 // reason instead of a missing block it would wait on forever.
 func IncompleteBlock(pr int, repo, reason string) string {
-	reason = neutralizeTerminator(reason)
-	data, err := json.Marshal(struct {
-		Schema int           `json:"schema"`
-		PR     int           `json:"pr"`
-		Repo   string        `json:"repo,omitempty"`
-		Status MachineStatus `json:"status"`
-		Reason string        `json:"reason"`
-	}{MachineBlockVersion, pr, repo, StatusIncomplete, reason})
+	m := IncompleteMachine(pr, repo, reason)
+	data, err := json.Marshal(m)
 	if err != nil {
 		return machineMarker + "\n{\"schema\":1,\"status\":\"incomplete\"}\n-->\n"
 	}

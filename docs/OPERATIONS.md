@@ -40,6 +40,10 @@ for a public HTTPS hostname.
 - `DASHBOARD_TOKEN` is a long random value (`openssl rand -hex 32`).
 - `WEBHOOK_SECRET` is a different long random value.
 - `AUTO_APPROVE=false` and `AUTO_MERGE=false` until you trust the output.
+  With `AUTO_APPROVE=false` every review event is `COMMENT`, which carries no
+  approve/request-changes signal: anything that gates on the review state must
+  read the machine block's `status` in the review body (or `status` from
+  `/api/reviews`) instead. See [AGENT_LOOP.md](AGENT_LOOP.md).
 - The private key is mounted read-only and is not in git.
 - `DB_PATH` is on a persistent volume, not inside the container layer.
 - The reverse proxy forwards `X-Forwarded-Proto: https`.
@@ -112,7 +116,10 @@ not a horizontally scaled service.
 - `/healthz` — liveness, no dependencies.
 - `/readyz` — returns 503 if SQLite is unavailable.
 - `/api/health` — JSON with the build version.
-- `/metrics` — Prometheus counters. Served only while the dashboard is enabled:
+- `/metrics` — Prometheus series. Counters for reviews, findings, auto-merges,
+  failures, LLM calls, rate-limited requests, and dashboard triggers, plus a
+  review-duration histogram, a `severity`/`category` findings counter, and a
+  queue-depth gauge. Served only while the dashboard is enabled:
   it returns 404 when the dashboard is off (no token on a public bind, or
   `DASHBOARD_ENABLED=false`). When `DASHBOARD_TOKEN` is set it also requires
   `Authorization: Bearer <token>`, so configure the scraper accordingly.

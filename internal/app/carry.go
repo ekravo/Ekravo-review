@@ -199,11 +199,32 @@ func severityOrder(s review.Severity) int {
 }
 
 // loadPrior fetches the previous review record once per run; callers pass it
-// to diffFor and the carry-forward step so the store is not queried twice.
-func (a *App) loadPrior(ctx context.Context, repo string, number int) *store.Review {
-	prev, ok, err := a.st.LatestReview(ctx, repo, number)
+// to diffFor and the carry-forward step so the store is not queried twice. A
+// review only counts as prior when its head is the current head or an ancestor
+// of it, so a force-push cannot resurrect findings from rewritten history.
+func (a *App) loadPrior(ctx context.Context, repo string, number int, headSHA string) *store.Review {
+	prev, ok, err := a.st.LatestReviewForHead(ctx, repo, number, headSHA, a.ancestryCheck(ctx, repo, headSHA))
 	if err != nil || !ok {
 		return nil
 	}
 	return prev
+}
+
+// ancestryCheck returns a predicate the store can use to decide whether a
+// stored review head is an ancestor of headSHA. A nil GitHub client (a
+// hand-built App in a test) yields nil, which makes the store accept only an
+// exact head match; the caller then takes the safe full-diff path.
+func (a *App) ancestryCheck(ctx context.Context, repo, headSHA string) func(string) bool {
+	if a.gh == nil || headSHA == "" {
+		return nil
+	}
+	return func(candidate string) bool {
+		ok, err := a.gh.IsAncestor(ctx, repo, candidate, headSHA)
+		if err != nil {
+			a.log.Warn("could not establish review ancestry; using a full diff",
+				"repo", repo, "ancestor", candidate, "head", headSHA, "err", err)
+			return false
+		}
+		return ok
+	}
 }

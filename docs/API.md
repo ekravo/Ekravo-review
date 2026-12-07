@@ -60,12 +60,22 @@ Readiness. Runs a 2-second database ping. Returns `200` with `ok`, or `503` with
 
 ### `GET /metrics`
 
-Prometheus text exposition (`ekravo_review_*` counters). Part of the admin
+Prometheus text exposition (`ekravo_review_*` series). Part of the admin
 surface: it returns `404` when the dashboard is disabled (no token on a
 non-loopback bind, or `DASHBOARD_ENABLED=false`). When `DASHBOARD_TOKEN` is set
 it requires the bearer token and otherwise returns `401` with
 `WWW-Authenticate: Bearer realm="metrics"`. When the token is empty the counters
 are unauthenticated, but only a loopback bind reaches them.
+
+Exported series:
+
+- `ekravo_review_review_duration_seconds` — histogram of one review attempt,
+  with buckets at 1, 5, 15, 30, 60, 120, 300, and 600 seconds.
+- `ekravo_review_findings_total{severity,category}` — counter of reported
+  findings. Label values come from model output and are escaped.
+- `ekravo_review_queue_depth` — gauge of reviews queued or currently running.
+- Counters: reviews, findings, auto-merges, failures, LLM calls, rate-limited
+  requests, and dashboard-triggered reviews.
 
 ### `GET|HEAD /api/health`
 
@@ -122,12 +132,19 @@ Paginated review list. Query parameters:
 - `q` — search text, truncated to 200 characters.
 - `sort` — `newest` (default) or `repo`.
 - `verdict` — filter by verdict.
+- `repo` + `pr` — look one pull request up by its natural key instead of paging
+  the list. Both are required together; `repo` must be an exact `owner/name` and
+  `pr` a positive number, otherwise the response is `400`. An unknown pull
+  request is `404`. The response is the same shape as `GET /api/reviews/{id}`,
+  so a caller that never saw the numeric review id can still gate on `status`.
 
 ```json
 {
   "reviews": [ { "id": 1, "repo": "owner/repo", "pr": 42, "title": "...",
-                 "verdict": "approve", "severity": "high", "state": "merged",
-                 "findings": 2, "created_at": "2026-01-02T03:04:05Z" } ],
+                 "verdict": "approve", "severity": "high", "status": "pass",
+                 "coverage": { "complete": true, "truncated": false },
+                 "state": "merged", "findings": 2,
+                 "created_at": "2026-01-02T03:04:05Z" } ],
   "total": 1,
   "counts": { "approve": 1 },
   "state_counts": { "merged": 1 },
@@ -136,16 +153,32 @@ Paginated review list. Query parameters:
 }
 ```
 
-Each list item is a review object plus `severity`, the worst finding severity,
-precomputed on write.
+Each list item is a review object plus `severity` (the worst finding severity,
+precomputed on write), `status`, and `coverage`. `status` and `coverage` are
+taken from the machine block stored with the review, so the list agrees with
+what the bot posted on the pull request; a row written before the block was
+persisted derives `status` from its verdict and reports `incomplete` for an
+unknown verdict.
 
 ### `GET /api/reviews/{id}`
 
 One review and its findings. `400` for a non-positive id, `404` when not found.
 
 ```json
-{ "review": { /* review object */ }, "findings": [ /* finding objects */ ] }
+{
+  "review":   { /* review object */ },
+  "findings": [ /* finding objects */ ],
+  "status":   "action_required",
+  "coverage": { /* machine coverage object */ },
+  "machine":  { /* the machine block, see AGENT_LOOP.md */ }
+}
 ```
+
+`machine` is the exact JSON object the bot embedded in the posted review body
+(schema, status, verdict, counts, coverage, and findings with their stable `id`
+and `blocking` flag). `status` and `coverage` are the same values lifted to the
+top level for a caller that only needs the gate. See
+[AGENT_LOOP.md](AGENT_LOOP.md) for the status values.
 
 ### `GET /api/repos`
 
@@ -258,7 +291,9 @@ created_at
 ```
 
 The findings JSON blob is not returned on the review object; use
-`/api/reviews/{id}` for the parsed findings. List items add `severity`.
+`/api/reviews/{id}` for the parsed findings. List items add `severity`, `status`,
+and `coverage`. The stored machine block is never part of the review object
+itself: the detail and repo+PR responses expose it as `machine`.
 
 **Finding** (`findings` in `/api/reviews/{id}`):
 

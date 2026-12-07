@@ -1000,6 +1000,39 @@ func (c *Client) CompareFiles(ctx context.Context, repo, base, head string) ([]C
 	return all, nil
 }
 
+// IsAncestor reports whether ancestor is part of descendant's history on the
+// same branch. GitHub's compare endpoint reports "ahead" when descendant is
+// ahead of ancestor and "identical" when they are the same commit; both mean
+// ancestor is reachable from descendant. "behind" and "diverged" do not. A
+// 404 (the commit was garbage-collected after a force-push) is not an error:
+// the caller must treat the old review as inapplicable.
+func (c *Client) IsAncestor(ctx context.Context, repo, ancestor, descendant string) (bool, error) {
+	if ancestor == "" || descendant == "" {
+		return false, nil
+	}
+	if ancestor == descendant {
+		return true, nil
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	path := fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=1", repo, ancestor, descendant)
+	if err := c.request(ctx, http.MethodGet, path, nil, &out); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	switch out.Status {
+	case "ahead", "identical":
+		return true, nil
+	default:
+		// "behind" and "diverged" are both force-push/rewritten-history
+		// signals. An unknown status fails closed so a full review runs.
+		return false, nil
+	}
+}
+
 // MergeRequest is the body for PUT /pulls/{n}/merge.
 type MergeRequest struct {
 	CommitTitle   string `json:"commit_title,omitempty"`
