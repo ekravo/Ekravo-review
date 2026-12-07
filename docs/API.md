@@ -210,6 +210,52 @@ to a shifted line keeps one row. Query parameter `status` filters to `open`,
 `counts` always describes the whole review, even when `status` filters the list.
 `resolved_review_id` is the review that stopped reporting the finding.
 
+### `GET /api/reviews/{id}/sarif`
+
+Exports the review's findings as a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
+log, so the findings the review already produced can be uploaded to GitHub code
+scanning, an IDE, or any other SARIF consumer without a second review pass. The
+response is `200` with `Content-Type: application/sarif+json` and an attachment
+filename; an unknown review is `404` and an unknown `status` is `400`.
+
+The document has one `run`. `tool.driver` is named `ekravo-review` and carries
+the binary's version, `tool.driver.rules` has one rule per distinct
+category/severity (`ekravo/bug`, `ekravo/security`, …), and `results` has one
+entry per finding with `ruleId`, `ruleIndex`, `level` (`error` for critical and
+high, `warning` for medium, `note` for low), `message.text`,
+`locations[].physicalLocation.artifactLocation.uri` set to the repository-relative
+path, `region.startLine` when the finding is line-anchored, and a
+`partialFingerprints.ekravoFingerprint/v1` entry matching the lifecycle
+fingerprint. A waived result carries an `external`/`accepted` suppression rather
+than being silently dropped.
+
+By default only `open` findings are exported: re-uploading a resolved or waived
+finding would reopen a closed alert on every run. Query parameter `status`
+accepts `open` (the default), `resolved`, `waived`, or `all`.
+
+```json
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    { "tool": { "driver": { "name": "ekravo-review", "version": "0.1.0-dev",
+                             "rules": [ { "id": "ekravo/security", "name": "security",
+                                          "defaultConfiguration": { "level": "error" } } ] } },
+      "results": [
+        { "ruleId": "ekravo/security", "ruleIndex": 0, "level": "error",
+          "message": { "text": "SQL injection" },
+          "locations": [ { "physicalLocation": {
+            "artifactLocation": { "uri": "app/main.go" },
+            "region": { "startLine": 12 } } } ] }
+      ] }
+  ]
+}
+```
+
+A review written before the lifecycle tables existed has no lifecycle rows; the
+export falls back to the findings blob stored with that review, so an older
+review still produces a usable log.
+
 ### `GET /api/reviews/{id}/events`
 
 The review-scoped audit trail, newest first. `limit` is 1-500 (default 100).

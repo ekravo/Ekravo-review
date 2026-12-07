@@ -46,7 +46,7 @@ func TestCanAutoMerge(t *testing.T) {
 		want   bool
 	}{
 		{"clean approved PR with green CI", func(*githubx.PullRequest) {}, "abc", githubx.CIStateSuccess, true},
-		{"no CI configured", func(*githubx.PullRequest) {}, "abc", githubx.CIStateNone, true},
+		{"no CI configured is not mergeable", func(*githubx.PullRequest) {}, "abc", githubx.CIStateNone, false},
 		{"red CI", func(*githubx.PullRequest) {}, "abc", githubx.CIStateFailure, false},
 		{"pending CI", func(*githubx.PullRequest) {}, "abc", githubx.CIStatePending, false},
 		{"unknown CI state", func(*githubx.PullRequest) {}, "abc", githubx.CIState("bogus"), false},
@@ -74,13 +74,17 @@ func TestCanAutoMerge(t *testing.T) {
 	}
 }
 
+// TestCIAllowsMerge pins the strict gate (R-29): only an explicit success
+// permits a merge. A repository that reports no CI is not mergeable either, so
+// auto-merge can never run on a commit no CI has verified.
 func TestCIAllowsMerge(t *testing.T) {
 	cases := map[githubx.CIState]bool{
 		githubx.CIStateSuccess:        true,
-		githubx.CIStateNone:           true,
+		githubx.CIStateNone:           false,
 		githubx.CIStatePending:        false,
 		githubx.CIStateFailure:        false,
 		githubx.CIState("unexpected"): false,
+		githubx.CIState(""):           false,
 	}
 	for state, want := range cases {
 		if got := ciAllowsMerge(state); got != want {

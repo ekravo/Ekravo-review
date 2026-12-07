@@ -136,6 +136,32 @@ The dashboard makes no third-party request at runtime: it ships its own CSS,
 JS, and iconography, and uses the system font stack. Its Content-Security-Policy
 allows no external origin.
 
+## Review check runs and auto-merge
+
+Every completed review publishes a GitHub check run named `ekravo-review` on the
+reviewed head SHA, through the App's checks API:
+
+- `success` when the review found nothing at or above the repository's `block_on`
+  severity (waived findings never block);
+- `failure` otherwise, with up to 50 annotations (path, line, level, message) for
+  the blocking findings — GitHub's per-request cap, so a longer list is truncated
+  and the summary says so;
+- `neutral` when the review was skipped (an empty diff or only ignored files), so
+  a required check reports rather than leaving the pull request stuck on
+  "Expected".
+
+A re-review of the same commit updates the existing run instead of adding a
+second one. The check run is a reporting signal: if the App lacks the
+`checks: write` permission, or GitHub rejects the request, the bot logs a warning
+and the review itself still succeeds.
+
+Auto-merge is strict. The bot merges only when GitHub reports `success` for the
+head commit's combined status and check runs. A pending or failing verdict
+blocks, an unrecognised state blocks, and a repository with no CI configured
+(`none`) also blocks: absence of a CI verdict is not evidence of a passing one.
+To opt in, configure a CI job or a required check on the commit — the bot's own
+`ekravo-review` check counts — and auto-merge resumes.
+
 ## Failure behaviour
 
 - A full worker queue returns HTTP `503` with `Retry-After`, so GitHub

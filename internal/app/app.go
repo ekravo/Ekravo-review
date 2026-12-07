@@ -763,10 +763,17 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 			a.log.Warn("could not post empty-diff machine block",
 				"repo", repo, "pr", number, "reason", reason, "err", err)
 		}
-		return a.st.SaveReview(ctx, &store.Review{
+		if err := a.st.SaveReview(ctx, &store.Review{
 			Repo: repo, PR: number, HeadSHA: pr.Head.SHA, Verdict: "skipped",
 			MachineJSON: string(incompleteJSON(number, repo, reason)),
-		})
+		}); err != nil {
+			return err
+		}
+		// A skipped review is neither a pass nor a failure, so the check run is
+		// neutral. It still has to exist: a required check that never reports
+		// leaves the pull request stuck on "Expected".
+		a.publishCheckRun(ctx, repo, checkRunInput{HeadSHA: pr.Head.SHA, Skipped: true})
+		return nil
 	}
 
 	meta := metaOf(pr)
@@ -987,6 +994,13 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	// the durable per-finding history keyed by fingerprint and review id.
 	a.recordFindingRound(ctx, saved.ID, repo, number, pr.Head.SHA, findings)
 
+	// Publish the verdict as a check run on the reviewed commit before the merge
+	// decision, so a branch protection rule on `ekravo-review` sees the result and
+	// the auto-merge gate reads this round's conclusion rather than a stale one.
+	a.publishCheckRun(ctx, repo, checkRunInput{
+		HeadSHA: pr.Head.SHA, BlockOn: rc.BlockOn, Findings: findings,
+	})
+
 	if a.maybeAutoMerge(ctx, repo, pr, verdict, partial) {
 		if err := a.st.MarkMerged(ctx, repo, number, pr.Head.SHA); err != nil {
 			a.log.Warn("auto-merge: could not record merge", "repo", repo, "pr", number, "err", err)
@@ -1035,18 +1049,15 @@ func canAutoMerge(pr *githubx.PullRequest, sha string, ci githubx.CIState) bool 
 		ciAllowsMerge(ci)
 }
 
-// ciAllowsMerge reports whether a CI verdict permits an auto-merge. Only an
-// explicitly green commit passes: a pending run may still fail, and a state
-// this client does not recognise must never be treated as green. CIStateNone
-// (the repository reports no statuses and no check runs) passes because there
-// is no CI to wait for; blocking on it would break every repository without
-// checks.
+// ciAllowsMerge reports whether a CI verdict permits an auto-merge. Auto-merge
+// now requires CI to report success for the reviewed commit: a pending run may
+// still fail, a state this client does not recognise must never be treated as
+// green, and CIStateNone (GitHub reported no statuses and no check runs) is
+// absence of evidence, not evidence of a pass. A repository without CI
+// therefore never auto-merges; configure a check for the bot's own
+// `ekravo-review` check run to opt in.
 func ciAllowsMerge(ci githubx.CIState) bool {
-	switch ci {
-	case githubx.CIStateSuccess, githubx.CIStateNone:
-		return true
-	}
-	return false
+	return ci == githubx.CIStateSuccess
 }
 
 // headCI returns the combined CI verdict for sha, asking GitHub at most once

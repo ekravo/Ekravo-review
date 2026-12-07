@@ -15,6 +15,9 @@ import (
 	"github.com/ekravo/Ekravo-review/v2/internal/review"
 )
 
+// TestAutoMergeRequiresGreenCI covers the strict gate: only a reported success
+// merges. A repository with no CI reports none, which is absence of evidence
+// rather than a pass, so it must not merge either.
 func TestAutoMergeRequiresGreenCI(t *testing.T) {
 	cases := []struct {
 		name string
@@ -24,7 +27,7 @@ func TestAutoMergeRequiresGreenCI(t *testing.T) {
 		{"green CI merges", "success", 1},
 		{"red CI blocks the merge", "failure", 0},
 		{"pending CI blocks the merge", "pending", 0},
-		{"no CI configured merges", "none", 1},
+		{"no CI configured blocks the merge", "none", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -844,8 +844,9 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 		s.handleReviewTrigger(w, r, n)
 		return
 	}
-	// GET /api/reviews/{id}/findings and /events expose the durable lifecycle
-	// and audit trail rather than the prose blob on the review row.
+	// GET /api/reviews/{id}/findings, /events, and /sarif expose the durable
+	// lifecycle, the audit trail, and a SARIF export rather than the prose blob
+	// on the review row.
 	if idRaw, sub, ok := strings.Cut(raw, "/"); ok {
 		n, err := strconv.ParseInt(idRaw, 10, 64)
 		if err != nil || n <= 0 {
@@ -858,6 +859,9 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 			return
 		case "events":
 			s.handleReviewEvents(w, r, n)
+			return
+		case "sarif":
+			s.handleReviewSARIF(w, r, n)
 			return
 		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
