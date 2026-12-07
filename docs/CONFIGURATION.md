@@ -186,6 +186,20 @@ Because a reverse proxy or tunnel can reach a loopback port, an empty token is
 not an authentication boundary once anything else can reach the port. Set
 `DASHBOARD_TOKEN` whenever the dashboard can be proxied.
 
+### Rate limiting
+
+| Variable | Default | Description |
+|---|---|---|
+| `RATE_LIMIT_ENABLED` | `true` | Token-bucket limiter for dashboard writes and bot commands. |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Sustained requests per minute for one caller. |
+| `RATE_LIMIT_BURST` | `20` | Back-to-back requests one caller may make. |
+
+Dashboard writes are keyed by the connection's remote address; bot commands are
+keyed by the commenter's GitHub login. Over-budget dashboard writes answer `429`
+with `Retry-After`; over-budget commands are dropped and logged. `/metrics`,
+`/api/health`, `/healthz` and `/readyz` are never limited. Set
+`RATE_LIMIT_ENABLED=false` only when a trusted proxy already does this.
+
 ### Storage and logging
 
 | Variable | Default | Description |

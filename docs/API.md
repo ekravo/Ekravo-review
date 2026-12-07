@@ -160,6 +160,36 @@ Repository statistics, the watch list, and every repository the App can reach.
 }
 ```
 
+### `POST /api/reviews/{id}/trigger`
+
+Re-runs the review behind an existing dashboard row. It looks the repository and
+pull request up from the stored review, enqueues a forced review, and answers
+`202 {"queued":true,"repo":"o/r","pr":3}`. `404` for an unknown review, `400`
+for a malformed id, `405` for any method other than POST, `503` with
+`Retry-After` when the worker queue is full.
+
+### `POST /api/review`
+
+Same trigger for a caller that has no stored review yet. Body
+`{"repo":"owner/name","pr":3}` (`number` is accepted as an alias for `pr`). The
+repository must be an exact `owner/name` and the number must be positive;
+anything else is `400 {"error":"repo and pr are required"}`. Returns `202` on
+success.
+
+Both trigger routes require the normal dashboard credential, are subject to the
+CSRF origin check, and count against the write rate limit below.
+
+### Rate limiting on writes
+
+Every state-changing dashboard request (`POST`, `PUT`, `PATCH`, `DELETE`) spends
+one token from a per-client-address token bucket after authentication. An empty
+bucket answers `429 {"error":"rate limited"}` with a positive `Retry-After` in
+seconds. Reads, `/metrics`, `/api/health`, `/healthz` and `/readyz` are never
+rate-limited, so monitoring and diagnosis keep working during an abuse burst.
+Bot commands are limited the same way, keyed by the commenter's GitHub login; a
+command over budget is dropped (the delivery still answers `202` so GitHub does
+not redeliver it) and `ekravo_review_rate_limited_total` is incremented.
+
 ### `GET /api/runtime`
 
 The effective runtime configuration (no secrets).

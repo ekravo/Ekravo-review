@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ekravo/Ekravo-review/review-finding.schema.json",
+  "title": "Review finding",
+  "description": "One line-anchored finding returned by the review model. The validator in schema.go supports the subset of JSON Schema used here: type, required, properties, enum, minimum, maximum, minLength, and additionalProperties.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["file", "line", "severity", "category", "title"],
+  "properties": {
+    "file": {
+      "type": "string",
+      "minLength": 1
+    },
+    "line": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["critical", "high", "medium", "low"]
+    },
+    "category": {
+      "type": "string",
+      "enum": ["bug", "security", "performance", "quality", "test", "docs"]
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "detail": {
+      "type": "string"
+    },
+    "fix": {
+      "type": "string"
+    }
+  }
+}

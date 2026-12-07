@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -141,13 +142,15 @@ var ErrQueueFull = errors.New("review queue is full")
 
 // Metrics holds counters exported at /metrics.
 type Metrics struct {
-	Webhooks atomic.Int64
-	Accepted atomic.Int64
-	Rejected atomic.Int64
-	Reviews  atomic.Int64
-	Merges   atomic.Int64
-	Failures atomic.Int64
-	LLMCalls atomic.Int64
+	Webhooks    atomic.Int64
+	Accepted    atomic.Int64
+	Rejected    atomic.Int64
+	Reviews     atomic.Int64
+	Merges      atomic.Int64
+	Failures    atomic.Int64
+	LLMCalls    atomic.Int64
+	RateLimited atomic.Int64
+	Triggered   atomic.Int64
 }
 
 // Handlers are the callbacks invoked for accepted deliveries.
@@ -157,7 +160,10 @@ type Handlers struct {
 	OnCommand      func(ctx context.Context, repo string, number int, command string, sender CommandSender) error
 	Ready          func(ctx context.Context) error
 	AvailableRepos func(ctx context.Context) ([]string, error)
-	Store          *store.Store
+	// TriggerReview enqueues a review requested from the dashboard. It returns
+	// ErrQueueFull when the worker queue cannot accept it.
+	TriggerReview func(ctx context.Context, repo string, number int) error
+	Store         *store.Store
 }
 
 // CommandSender identifies the author of a command comment so the app can
@@ -180,9 +186,22 @@ type Server struct {
 	// dashboardOn is cfg.Dashboard.Enabled unless the dashboard would be
 	// exposed without a token, in which case it is switched off at startup.
 	dashboardOn bool
-	sessions    *sessionStore
-	deliveries  *deliveryCache
-	logins      *failureLimiter
+	// metricsToken is the bearer credential for /metrics: METRICS_TOKEN when
+	// set, otherwise the dashboard token. An empty value serves metrics
+	// unauthenticated, because monitoring must work while the process is up
+	// even when the admin surface is switched off.
+	metricsToken string
+	// publicOrigin is the parsed PUBLIC_ORIGIN, nil when unset. It is the only
+	// origin the CSRF check can trust behind a TLS-terminating proxy, where
+	// r.Host is the internal upstream address.
+	publicOrigin *url.URL
+	sessions     *sessionStore
+	deliveries   *deliveryCache
+	logins       *failureLimiter
+	// limiter bounds how often one caller may drive the dashboard's write
+	// endpoints and the bot's commands. It is nil when rate limiting is
+	// disabled, and nil-safe: a nil limiter allows everything.
+	limiter *tokenBucket
 }
 
 // New builds the server. Call Start to listen.
@@ -205,22 +224,47 @@ func New(cfg *config.Config, log *slog.Logger, metrics *Metrics, handlers Handle
 	}
 
 	s := &Server{
-		cfg:         cfg,
-		log:         log,
-		metrics:     metrics,
-		handlers:    handlers,
-		store:       handlers.Store,
-		dashboardOn: dashboardOn,
-		sessions:    newSessionStore(sessionTTL, maxSessions),
-		deliveries:  newDeliveryCache(deliveryTTL, maxDeliveries),
-		logins:      newFailureLimiter(loginFailureLimit, loginFailureWindow),
+		cfg:          cfg,
+		log:          log,
+		metrics:      metrics,
+		handlers:     handlers,
+		store:        handlers.Store,
+		dashboardOn:  dashboardOn,
+		metricsToken: strings.TrimSpace(cfg.Dashboard.MetricsToken),
+		sessions:     newSessionStore(sessionTTL, maxSessions),
+		deliveries:   newDeliveryCache(deliveryTTL, maxDeliveries),
+		logins:       newFailureLimiter(loginFailureLimit, loginFailureWindow),
 		command: regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(cfg.Bot.Handle) +
 			`\s+(review|explain|summarize|recheck|learn|forget|learnings)\b([^\n]*)`),
+	}
+	if cfg.RateLimit.LimitsEnabled() {
+		s.limiter = newTokenBucket(cfg.RateLimit.PerMinuteOrDefault(), cfg.RateLimit.BurstOrDefault())
+	}
+	if s.metricsToken == "" {
+		// Fall back to the dashboard token so an existing deployment needs no
+		// new secret to keep its counters private.
+		s.metricsToken = strings.TrimSpace(cfg.Dashboard.Token)
+	}
+	if s.metricsToken == "" && !config.IsLoopbackAddr(cfg.Bot.Address) {
+		log.Warn("metrics are unauthenticated: set METRICS_TOKEN (or DASHBOARD_TOKEN) to require a bearer token",
+			"addr", cfg.Bot.Address)
+	}
+	if origin := strings.TrimSpace(cfg.Dashboard.PublicOrigin); origin != "" {
+		parsed, err := config.ParsePublicOrigin(origin)
+		if err != nil {
+			// Validate rejects this at startup; a Config literal built by an
+			// embedder must fail closed rather than fall back to r.Host.
+			log.Error("PUBLIC_ORIGIN ignored: not a usable origin", "origin", origin, "err", err)
+		} else {
+			s.publicOrigin = parsed
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/webhook", s.handleWebhook)
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/readyz", s.handleReady)
+	// Metrics are registered unconditionally: the dashboard is an admin
+	// surface an operator may switch off, but monitoring must keep working.
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	s.registerAPI(mux)
 	if s.dashboardOn {
@@ -275,14 +319,11 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	// Metrics are part of the admin surface: a dashboard that is switched off
-	// (no token on a public bind, or DASHBOARD_ENABLED=false) must not expose
-	// webhook and review counters to the internet either.
-	if !s.dashboardOn {
-		http.NotFound(w, r)
-		return
-	}
-	if strings.TrimSpace(s.cfg.Dashboard.Token) != "" && !s.authorized(r) {
+	// Metrics are always reachable while the process is up. Auth is a separate
+	// concern from the dashboard: METRICS_TOKEN (falling back to the dashboard
+	// token) protects them, and switching the dashboard off must never blind
+	// monitoring by 404ing this endpoint.
+	if s.metricsToken != "" && !s.metricsAuthorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="metrics"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -298,6 +339,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	write("ekravo_review_auto_merges_total", "Pull requests auto-merged after a clean review.", s.metrics.Merges.Load())
 	write("ekravo_review_failures_total", "Failed review attempts.", s.metrics.Failures.Load())
 	write("ekravo_review_llm_calls_total", "LLM requests issued.", s.metrics.LLMCalls.Load())
+	write("ekravo_review_rate_limited_total", "Requests refused by the per-caller rate limiter.", s.metrics.RateLimited.Load())
+	write("ekravo_review_triggered_total", "Reviews requested from the dashboard.", s.metrics.Triggered.Load())
 }
 
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -476,6 +519,17 @@ func (s *Server) dispatch(event string, body []byte) error {
 		}
 		repo := p.Repository.FullName
 		if _, ignored := s.cfg.GitHub.IgnoreRepos[strings.ToLower(repo)]; ignored {
+			return nil
+		}
+		// One caller must not drive the bot in a loop: a command costs a GitHub
+		// write and often a model call. A refused command is dropped rather than
+		// retried, and the delivery still answers 202 so GitHub does not
+		// redeliver it.
+		if ok, wait := s.limiter.allow("cmd:" + strings.ToLower(p.Sender.Login)); !ok {
+			s.metrics.RateLimited.Add(1)
+			s.log.Warn("command rate limited",
+				"repo", repo, "pr", p.Issue.Number, "login", p.Sender.Login,
+				"retry_after", wait.String())
 			return nil
 		}
 		if s.handlers.OnCommand != nil {

@@ -22,22 +22,96 @@ func TestParseFindingsAcceptsModelVariants(t *testing.T) {
 	cases := map[string]string{
 		"envelope":      `{"findings":[{"file":"app/main.go","line":2,"severity":"high","category":"security","title":"t","fix":"f"}]}`,
 		"bare array":    `[{"file":"app/main.go","line":2,"severity":"high","category":"security","title":"t","fix":"f"}]`,
-		"issues key":    `{"issues":[{"path":"app/main.go","line":"2","severity":"HIGH","category":"BUG","summary":"t","suggestion":"f"}]}`,
+		"issues key":    `{"issues":[{"path":"app/main.go","line":2,"severity":"HIGH","category":"BUG","summary":"t","suggestion":"f"}]}`,
 		"nested review": `{"review":{"findings":[{"file":"app/main.go","line":2,"severity":"high","category":"bug","title":"t","fix":"f"}]}}`,
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
-			got, err := ParseFindings([]byte(raw))
+			got, dropped, err := ParseFindings([]byte(raw))
 			if err != nil {
 				t.Fatalf("ParseFindings: %v", err)
 			}
 			if len(got) != 1 {
-				t.Fatalf("findings = %d, want 1", len(got))
+				t.Fatalf("findings = %d, want 1 (dropped = %+v)", len(got), dropped)
 			}
 			if got[0].File != "app/main.go" || got[0].Line != 2 || got[0].Title == "" {
 				t.Fatalf("parsed = %+v", got[0])
 			}
 		})
+	}
+}
+
+// TestParseFindingsRejectsInvalidWithReason pins R-14: schema violations are
+// dropped with a reason instead of being coerced into a plausible finding.
+func TestParseFindingsRejectsInvalidWithReason(t *testing.T) {
+	valid := `{"file":"app/main.go","line":2,"severity":"high","category":"bug","title":"t","fix":"f"}`
+	cases := map[string]struct {
+		raw  string
+		want string
+	}{
+		"string line": {
+			`{"file":"app/main.go","line":"2","severity":"high","category":"bug","title":"t"}`,
+			`field "line": must be integer, got string`,
+		},
+		"missing title": {
+			`{"file":"app/main.go","line":2,"severity":"high","category":"bug"}`,
+			`field "title": is required`,
+		},
+		"unknown severity": {
+			`{"file":"app/main.go","line":2,"severity":"blocker","category":"bug","title":"t"}`,
+			`field "severity": must be one of critical, high, medium, low`,
+		},
+		"unknown category": {
+			`{"file":"app/main.go","line":2,"severity":"high","category":"style","title":"t"}`,
+			`field "category": must be one of bug, security, performance, quality, test, docs`,
+		},
+		"confidence out of range": {
+			`{"file":"app/main.go","line":2,"severity":"high","category":"bug","title":"t","confidence":1.4}`,
+			`field "confidence": must be <= 1`,
+		},
+		"wrong file type": {
+			`{"file":42,"line":2,"severity":"high","category":"bug","title":"t"}`,
+			`field "file": must be string, got number`,
+		},
+		"not an object": {
+			`["not a finding"]`,
+			`finding 2 is not a JSON object`,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"findings":[` + valid + `,` + tc.raw + `]}`
+			kept, dropped, err := ParseFindings([]byte(raw))
+			if err != nil {
+				t.Fatalf("ParseFindings: %v", err)
+			}
+			if len(kept) != 1 {
+				t.Fatalf("kept = %d, want the valid finding to survive", len(kept))
+			}
+			if len(dropped) != 1 {
+				t.Fatalf("dropped = %+v, want exactly one invalid finding", dropped)
+			}
+			if !strings.Contains(dropped[0].Reason, tc.want) {
+				t.Fatalf("reason = %q, want it to contain %q", dropped[0].Reason, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseFindingsSchemaIsEmbedded proves the embedded document is a valid
+// schema and that the required-field contract is what callers rely on.
+func TestParseFindingsSchemaIsEmbedded(t *testing.T) {
+	schema, err := loadFindingSchema()
+	if err != nil {
+		t.Fatalf("embedded schema: %v", err)
+	}
+	if schema["type"] != "object" {
+		t.Fatalf("schema type = %v, want object", schema["type"])
+	}
+	required, ok := schema["required"].([]any)
+	if !ok || len(required) == 0 {
+		t.Fatalf("schema required = %v", schema["required"])
 	}
 }
 

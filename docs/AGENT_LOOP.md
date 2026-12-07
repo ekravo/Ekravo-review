@@ -21,7 +21,7 @@ byte-budget truncation of the human markdown cannot cut it off:
  "findings":[{"id":"f-0123456789ab","file":"a.go","line":10,"severity":"high",
               "category":"bug","blocking":true,"confidence":0.9,
               "title":"…","detail":"…","fix":"…","carried":false}],
- "resolved_since_last_round":["f-…"]}
+ "resolved_since_last_round":["fp-…"]}
 -->
 ```
 
@@ -37,10 +37,13 @@ JSON-decoding what is between them.
 | `action_required` | blocking findings exist | fix every finding with `blocking:true`, push |
 | `pass` | complete review, nothing to fix | done — merge or hand off |
 | `pass_with_suggestions` | approved; notes are optional | done — **do not push commits just to address notes** |
-| `incomplete` | truncated diff or failed sections | not a pass; request `@bot review` again |
+| `incomplete` | truncated diff, unreviewed files, or failed sections | not a pass; request `@bot review` again |
 | `error` | the review failed | retry |
 
-A partial review can never report `pass`. Green on part of a diff is not green.
+A partial review can never report `pass`. Green on part of a diff is not green:
+a hunk cut by the per-file line cap, a file dropped by the file limit, and a
+file whose patch could not be read (binary, rename-only, unparsable) all set
+`coverage.truncated` and force `incomplete`, and auto-merge refuses.
 
 ## Verdicts and GitHub review events
 
@@ -56,17 +59,25 @@ With `AUTO_APPROVE=false` every event is COMMENT; use the machine block's
 
 ## Findings
 
-- `id` is stable across rounds for the same defect on the same line
-  (hash of file, line, category, title). Track it to know what is new,
-  still open, and resolved.
+- `id` is line-anchored: a hash of file, line, category, and title. It is the
+  display handle for a finding, and it changes when the defect moves to another
+  line.
+- Resolution is fingerprint-anchored, not line-anchored. A fingerprint is a
+  hash of file, category, and lowercased title with no line component, so a
+  push that only shifts lines does not look like a fix. Match prior rounds on
+  the fingerprint; use `id` only to name a finding in prose.
 - `blocking` reflects the repo's `block_on` policy. Only blocking findings
   gate the verdict; fixing non-blocking notes is optional and can attract
   fresh nits — don't loop on them.
 - `carried:true` marks an open blocking finding from an earlier round that
   the new commits did not touch. Incremental re-reviews carry these forward,
-  so an unrelated push cannot make an unfixed blocker disappear.
-- `resolved_since_last_round` lists prior finding IDs this round no longer
-  reports — confirmation your fixes landed.
+  so an unrelated push cannot make an unfixed blocker disappear. A finding is
+  not carried forever: if its file is deleted or renamed away it resolves, and
+  a renamed file's finding follows the new path.
+- `resolved_since_last_round` lists the fingerprints of prior findings this
+  round no longer reports — confirmation your fixes landed. These are
+  fingerprints (`fp-…`), not display `id`s (`f-…`), so compare them across
+  rounds rather than against this round's finding list.
 
 ## Convergence guarantees
 

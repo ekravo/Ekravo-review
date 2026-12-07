@@ -45,6 +45,14 @@ type MachineFinding struct {
 	Detail     string   `json:"detail,omitempty"`
 	Fix        string   `json:"fix"`
 	Carried    bool     `json:"carried,omitempty"`
+	// Evidence is the web-verified support attached to a finding. It is
+	// omitted when the finding was not checked against sources.
+	Evidence     *Evidence `json:"evidence,omitempty"`
+	EvidenceNote string    `json:"evidence_note,omitempty"`
+	// Waived reports that a maintainer accepted the finding, so it is not
+	// blocking and must not be treated as work to do.
+	Waived   bool   `json:"waived,omitempty"`
+	WaivedBy string `json:"waived_by,omitempty"`
 }
 
 // MachineCoverage tells the reader how much of the PR this review saw.
@@ -56,23 +64,33 @@ type MachineCoverage struct {
 	Incremental    bool   `json:"incremental"`
 	SinceSHA       string `json:"since_sha,omitempty"`
 	Dropped        int    `json:"dropped"`
-	InlinePosted   int    `json:"inline_posted"`
+	// DroppedReasons breaks Dropped down by why a finding was discarded, so a
+	// reader can tell "the model hallucinated files" from "the per-file cap
+	// bit". The values sum to Dropped; the field is additive and omitted when
+	// nothing was dropped.
+	DroppedReasons map[string]int `json:"dropped_reasons,omitempty"`
+	InlinePosted   int            `json:"inline_posted"`
 }
 
 // MachineReview is the JSON payload inside the hidden marker. Everything an
 // agent needs — verdict, worklist, done-condition, coverage — in one parse.
 type MachineReview struct {
-	Schema      int              `json:"schema"`
-	PR          int              `json:"pr"`
-	Repo        string           `json:"repo,omitempty"`
-	HeadSHA     string           `json:"head_sha"`
-	Status      MachineStatus    `json:"status"`
-	Verdict     string           `json:"verdict"`
-	Blocking    int              `json:"blocking"`
-	Counts      map[Severity]int `json:"counts"`
-	Coverage    MachineCoverage  `json:"coverage"`
-	Findings    []MachineFinding `json:"findings"`
-	ResolvedIDs []string         `json:"resolved_since_last_round,omitempty"`
+	Schema   int              `json:"schema"`
+	PR       int              `json:"pr"`
+	Repo     string           `json:"repo,omitempty"`
+	HeadSHA  string           `json:"head_sha"`
+	Status   MachineStatus    `json:"status"`
+	Verdict  string           `json:"verdict"`
+	Blocking int              `json:"blocking"`
+	Counts   map[Severity]int `json:"counts"`
+	// Waived counts findings a maintainer accepted; they are excluded from
+	// Blocking and from the verdict.
+	Waived   int              `json:"waived,omitempty"`
+	Coverage MachineCoverage  `json:"coverage"`
+	Findings []MachineFinding `json:"findings"`
+	// ResolvedIDs holds fingerprints (not line-anchored IDs) of prior
+	// findings this round no longer reports.
+	ResolvedIDs []string `json:"resolved_since_last_round,omitempty"`
 }
 
 // StatusOf maps a verdict and coverage flags to the machine status enum.
@@ -107,6 +125,7 @@ func MachineBlock(in SummaryInput) string {
 		Verdict:  in.Verdict.Decision,
 		Blocking: in.Verdict.Blocking,
 		Counts:   in.Verdict.Counts,
+		Waived:   in.Verdict.Waived,
 		Coverage: MachineCoverage{
 			Complete:       status == StatusPass || status == StatusPassSuggestions || status == StatusActionRequired,
 			Truncated:      in.Truncated,
@@ -115,6 +134,7 @@ func MachineBlock(in SummaryInput) string {
 			Incremental:    in.Incremental,
 			SinceSHA:       in.SinceSHA,
 			Dropped:        in.Dropped,
+			DroppedReasons: in.DroppedReasons,
 			InlinePosted:   in.InlinePosted,
 		},
 		Findings:    make([]MachineFinding, 0, len(in.Findings)),
@@ -122,17 +142,21 @@ func MachineBlock(in SummaryInput) string {
 	}
 	for _, f := range in.Findings {
 		m.Findings = append(m.Findings, MachineFinding{
-			ID:         f.ID(),
-			File:       f.File,
-			Line:       f.Line,
-			Severity:   f.Severity,
-			Category:   f.Category,
-			Blocking:   Blocking(f, in.Verdict.BlockOn),
-			Confidence: f.Confidence,
-			Title:      neutralizeTerminator(f.Title),
-			Detail:     neutralizeTerminator(f.Detail),
-			Fix:        neutralizeTerminator(f.Fix),
-			Carried:    f.Carried,
+			ID:           f.ID(),
+			File:         f.File,
+			Line:         f.Line,
+			Severity:     f.Severity,
+			Category:     f.Category,
+			Blocking:     Blocking(f, in.Verdict.BlockOn),
+			Confidence:   f.Confidence,
+			Title:        neutralizeTerminator(f.Title),
+			Detail:       neutralizeTerminator(f.Detail),
+			Fix:          neutralizeTerminator(f.Fix),
+			Carried:      f.Carried,
+			Evidence:     f.Evidence,
+			EvidenceNote: neutralizeTerminator(f.EvidenceNote),
+			Waived:       f.Waived,
+			WaivedBy:     f.WaivedBy,
 		})
 	}
 	data, err := json.Marshal(m)
@@ -142,6 +166,34 @@ func MachineBlock(in SummaryInput) string {
 		return machineMarker + "\n{\"schema\":1,\"status\":\"error\"}\n-->\n"
 	}
 	return machineMarker + "\n" + string(data) + "\n-->\n"
+}
+
+// Reasons a review produced an incomplete machine block without consulting
+// the model. They are part of the wire contract: readers match on them.
+const (
+	// ReasonEmptyDiff is emitted when the pull request has no changed files.
+	ReasonEmptyDiff = "empty_diff"
+	// ReasonNoReviewableFiles is emitted when the diff exists but every file
+	// was ignored, removed, or unparsable.
+	ReasonNoReviewableFiles = "no_reviewable_files"
+)
+
+// IncompleteBlock renders the machine contract for a review that ran but
+// covered nothing, so an automated reader sees status "incomplete" with a
+// reason instead of a missing block it would wait on forever.
+func IncompleteBlock(pr int, repo, reason string) string {
+	reason = neutralizeTerminator(reason)
+	data, err := json.Marshal(struct {
+		Schema int           `json:"schema"`
+		PR     int           `json:"pr"`
+		Repo   string        `json:"repo,omitempty"`
+		Status MachineStatus `json:"status"`
+		Reason string        `json:"reason"`
+	}{MachineBlockVersion, pr, repo, StatusIncomplete, reason})
+	if err != nil {
+		return machineMarker + "\n{\"schema\":1,\"status\":\"incomplete\"}\n-->\n"
+	}
+	return fmt.Sprintf("%s\n%s\n-->\n", machineMarker, data)
 }
 
 // FailureBlock renders the machine contract for a failed review, so an agent

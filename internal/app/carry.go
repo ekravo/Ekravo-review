@@ -12,15 +12,34 @@ import (
 	"github.com/ekravo/Ekravo-review/v2/internal/store"
 )
 
+// headTree is the set of paths that exist at the reviewed commit. A nil
+// headTree means the listing could not be read (or GitHub truncated it), so a
+// path missing from the incremental diff is not proof of deletion.
+type headTree map[string]bool
+
+// has reports whether path exists at the reviewed commit.
+func (h headTree) has(path string) bool { return h[path] }
+
 // carryForward keeps an incremental re-review honest. The incremental diff
 // only shows new commits, so a blocking finding the author never fixed would
 // otherwise vanish from the verdict and the PR would approve itself green.
+//
 // A prior finding is resolved when the new commits edit or remove its anchor
-// line; findings whose file was not touched at all are carried forward.
-func carryForward(prior []review.Finding, touched []*diff.File, blockOn string) (carried, resolved []review.Finding) {
+// line, and also when its file is gone from the head tree: a deleted or
+// renamed-away file can never be fixed, so carrying the finding forever would
+// keep the PR red for good. Findings whose file was not touched at all are
+// carried forward. When the head tree is unknown (head == nil) an absent path
+// is carried, never resolved: a listing failure must not clear a blocker.
+func carryForward(prior []review.Finding, touched []*diff.File, head headTree, blockOn string) (carried, resolved []review.Finding) {
 	byPath := make(map[string]*diff.File, len(touched))
 	for _, f := range touched {
 		byPath[f.Path] = f
+		// A rename lands in the diff under its new path; index the old one too
+		// so a finding anchored before the rename is found, not treated as an
+		// untouched file.
+		if f.OldPath != "" && f.OldPath != f.Path {
+			byPath[f.OldPath] = f
+		}
 	}
 	for _, p := range prior {
 		// Only blocking findings gate the verdict; optional notes are not
@@ -29,7 +48,23 @@ func carryForward(prior []review.Finding, touched []*diff.File, blockOn string) 
 			continue
 		}
 		f := byPath[p.File]
-		if f == nil || !lineTouched(f, p.Line) {
+		if f == nil {
+			if head != nil && !head.has(p.File) {
+				// The file no longer exists at head: deleted, or renamed away
+				// with no content change to follow.
+				resolved = append(resolved, p)
+				continue
+			}
+			p.Carried = true
+			carried = append(carried, p)
+			continue
+		}
+		if f.Path != p.File {
+			// The file was renamed: follow it to the new path so the finding
+			// stops pointing at a path that no longer exists.
+			p.File = f.Path
+		}
+		if !lineTouched(f, p.Line) {
 			p.Carried = true
 			carried = append(carried, p)
 			continue
@@ -64,15 +99,19 @@ func priorFindings(prev *store.Review) []review.Finding {
 }
 
 // mergeCarried combines this round's findings with carried-forward ones,
-// dropping any carried finding the model re-reported on the same line.
+// dropping any carried finding the model re-reported. Matching is
+// fingerprint-anchored, so a re-report that moved to a shifted line still
+// supersedes the carried copy; the file:line key is kept as well so a
+// reworded re-report on the same anchor wins too.
 func mergeCarried(fresh, carried []review.Finding) []review.Finding {
-	seen := make(map[string]bool, len(fresh))
+	seen := make(map[string]bool, 2*len(fresh))
 	for _, f := range fresh {
+		seen[f.Fingerprint()] = true
 		seen[f.File+":"+strconv.Itoa(f.Line)] = true
 	}
 	out := append([]review.Finding(nil), fresh...)
 	for _, c := range carried {
-		if seen[c.File+":"+strconv.Itoa(c.Line)] {
+		if seen[c.Fingerprint()] || seen[c.File+":"+strconv.Itoa(c.Line)] {
 			continue
 		}
 		out = append(out, c)
@@ -80,19 +119,24 @@ func mergeCarried(fresh, carried []review.Finding) []review.Finding {
 	return out
 }
 
-// resolvedIDs lists previous-round findings this round no longer reports.
+// resolvedFingerprints lists previous-round findings this round no longer
+// reports. Matching is fingerprint-anchored: an edit that only shifts lines
+// does not resolve a defect the model still reports.
 // An edited anchor only counts as resolved when the model did not re-report
 // a defect on the same file:line; otherwise the fix failed and the finding
 // is still open under its new wording. The touched list is the incremental
 // diff, whose old side matches the previous head the findings anchor to.
-func resolvedIDs(prior, current []review.Finding, touched []*diff.File, touchedResolved []review.Finding) []string {
+func resolvedFingerprints(prior, current []review.Finding, touched []*diff.File, touchedResolved []review.Finding) []string {
 	byPath := make(map[string]*diff.File, len(touched))
 	for _, f := range touched {
 		byPath[f.Path] = f
+		if f.OldPath != "" && f.OldPath != f.Path {
+			byPath[f.OldPath] = f
+		}
 	}
-	nowID := make(map[string]bool, len(current))
+	nowFP := make(map[string]bool, len(current))
 	for _, f := range current {
-		nowID[f.ID()] = true
+		nowFP[f.Fingerprint()] = true
 	}
 	reopened := make(map[string]bool, len(touchedResolved))
 	for _, p := range touchedResolved {
@@ -101,16 +145,25 @@ func resolvedIDs(prior, current []review.Finding, touched []*diff.File, touchedR
 				continue
 			}
 			if f.Line == p.Line || lineTouchedNew(byPath[f.File], f.Line) {
-				reopened[p.ID()] = true
+				reopened[p.Fingerprint()] = true
 				break
 			}
 		}
 	}
+	seen := make(map[string]bool, len(prior))
 	var out []string
 	for _, p := range prior {
-		if !nowID[p.ID()] && !reopened[p.ID()] {
-			out = append(out, p.ID())
+		// Follow a rename first: a finding carried under its new path is
+		// still open and must never be reported resolved.
+		if f := byPath[p.File]; f != nil {
+			p.File = f.Path
 		}
+		fp := p.Fingerprint()
+		if nowFP[fp] || reopened[fp] || seen[fp] {
+			continue
+		}
+		seen[fp] = true
+		out = append(out, fp)
 	}
 	sort.Strings(out)
 	return out

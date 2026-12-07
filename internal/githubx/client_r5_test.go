@@ -227,6 +227,46 @@ func TestGetFileRejectsUnknownEncoding(t *testing.T) {
 	}
 }
 
+// CreateReviewComment is the per-comment fallback used when a batched review
+// is rejected. It must pin the reviewed commit and send the anchor fields.
+func TestCreateReviewCommentPostsIndividualComment(t *testing.T) {
+	var got struct {
+		Body     string `json:"body"`
+		CommitID string `json:"commit_id"`
+		Path     string `json:"path"`
+		Line     int    `json:"line"`
+		Side     string `json:"side"`
+	}
+	var posts int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/o/r/pulls/3/comments" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		atomic.AddInt32(&posts, 1)
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 55})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	id, err := c.CreateReviewComment(context.Background(), "o/r", 3, "sha-3", ReviewComment{
+		Path: "a.go", Line: 4, Side: "RIGHT", Body: "inline body",
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewComment: %v", err)
+	}
+	if id != 55 || atomic.LoadInt32(&posts) != 1 {
+		t.Fatalf("id/posts = %d/%d", id, posts)
+	}
+	if got.Body != "inline body" || got.CommitID != "sha-3" || got.Path != "a.go" || got.Line != 4 || got.Side != "RIGHT" {
+		t.Fatalf("posted body = %+v", got)
+	}
+}
+
 // A retried POST could create a duplicate review or comment, so writes must be
 // attempted exactly once even when the server errors.
 func TestPostIsNotRetried(t *testing.T) {

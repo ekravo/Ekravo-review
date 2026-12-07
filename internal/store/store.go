@@ -265,6 +265,11 @@ CREATE TABLE IF NOT EXISTS settings (
 			return err
 		}
 	}
+	// Versioned schema changes (the findings lifecycle tables) are applied after
+	// the base schema so an upgrade records exactly which versions it carries.
+	if err := applyMigrations(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration: %w", err)
 	}
@@ -633,9 +638,11 @@ func (s *Store) ReviewCounts(ctx context.Context, query string) (map[string]int,
 }
 
 // ActiveReviewCounts groups reviews that are still live by verdict. Merged and
-// closed pull requests are excluded so Now/Next totals stay actionable.
+// closed pull requests are excluded so Now/Next totals stay actionable, and so
+// are "skipped" rows: a review that had nothing to look at is finished work,
+// not an open item that would inflate the Now column forever.
 func (s *Store) ActiveReviewCounts(ctx context.Context, query string) (map[string]int, error) {
-	where := "state NOT IN ('merged', 'closed')"
+	where := "state NOT IN ('merged', 'closed') AND verdict <> 'skipped'"
 	args := []any{}
 	if q := strings.TrimSpace(query); q != "" {
 		like := "%" + q + "%"

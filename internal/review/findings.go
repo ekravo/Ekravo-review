@@ -67,14 +67,55 @@ type Finding struct {
 	// Carried marks an open finding brought forward from an earlier review
 	// round because the new commits did not resolve it.
 	Carried bool `json:"carried,omitempty"`
+
+	// Waived marks a finding a maintainer explicitly accepted. A waived finding
+	// stays in the summary so the acceptance is visible, but it never blocks the
+	// verdict or an auto-merge.
+	Waived bool `json:"waived,omitempty"`
+	// WaivedBy is the login that waived the finding.
+	WaivedBy string `json:"waived_by,omitempty"`
+}
+
+// Waiver is the verdict-facing view of a stored waiver: who accepted a finding
+// and why. The store keeps the durable record; this is what the decision needs.
+type Waiver struct {
+	By     string
+	Reason string
+}
+
+// ApplyWaivers marks every finding whose fingerprint a maintainer waived. It is
+// the single place waivers reach the verdict, so the bot, the CLI and the SARIF
+// exporter cannot disagree about what is blocking.
+func ApplyWaivers(findings []Finding, waived map[string]string) {
+	if len(waived) == 0 {
+		return
+	}
+	for i := range findings {
+		if by, ok := waived[findings[i].Fingerprint()]; ok {
+			findings[i].Waived = true
+			findings[i].WaivedBy = by
+		}
+	}
 }
 
 // ID returns a stable identity for a finding across review rounds: the same
 // defect on the same added line keeps the same ID, so agents can track what
-// is new, still open, and resolved.
+// is new, still open, and resolved. It is line-anchored, so it is the display
+// handle only: any push that shifts the anchor changes the ID. Resolution is
+// anchored on Fingerprint instead.
 func (f Finding) ID() string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s", f.File, f.Line, f.Category, strings.ToLower(f.Title))))
 	return "f-" + hex.EncodeToString(sum[:6])
+}
+
+// Fingerprint identifies the defect itself, independent of where it currently
+// sits: sha256 of file|category|lower(title) with no line component. Two rounds
+// of the same defect share a fingerprint even when an unrelated edit shifted
+// the anchor line, which is what carry-forward matching and
+// resolved_since_last_round use. It is not a display handle; use ID for that.
+func (f Finding) Fingerprint() string {
+	sum := sha256.Sum256([]byte(f.File + "|" + f.Category + "|" + strings.ToLower(f.Title)))
+	return "fp-" + hex.EncodeToString(sum[:])
 }
 
 // Dropped records a finding removed by validation, for logs and metrics.
@@ -83,25 +124,45 @@ type Dropped struct {
 	Reason  string
 }
 
+// findingFieldAliases maps canonical finding fields to the names small models
+// use instead. Aliases are copied into the canonical key before schema
+// validation; values are never coerced, so a wrong type is rejected rather than
+// silently converted.
+var findingFieldAliases = []struct {
+	canonical string
+	aliases   []string
+}{
+	{"file", []string{"path", "filename"}},
+	{"line", []string{"line_number", "start_line", "new_line"}},
+	{"severity", []string{"priority", "level"}},
+	{"category", []string{"type", "kind"}},
+	{"confidence", []string{"score"}},
+	{"title", []string{"summary", "message", "issue"}},
+	{"detail", []string{"details", "description", "body", "explanation"}},
+	{"fix", []string{"suggestion", "recommendation", "remediation"}},
+}
+
 // ParseFindings accepts the shapes small models actually return:
 // {"findings":[...]}, {"issues":[...]}, a bare array, or a nested object.
-// Numeric fields are coerced from strings and common aliases are mapped.
-func ParseFindings(raw []byte) ([]Finding, error) {
+// Common aliases are mapped to canonical field names, then every item is
+// validated against the embedded JSON schema. An item that fails validation is
+// dropped with a reason instead of being coerced into a plausible finding.
+func ParseFindings(raw []byte) ([]Finding, []Dropped, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return nil, fmt.Errorf("empty model output")
+		return nil, nil, fmt.Errorf("empty model output")
 	}
 
 	var items []json.RawMessage
 	switch trimmed[0] {
 	case '[':
 		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, fmt.Errorf("decode findings array: %w", err)
+			return nil, nil, fmt.Errorf("decode findings array: %w", err)
 		}
 	default:
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &obj); err != nil {
-			return nil, fmt.Errorf("decode findings object: %w", err)
+			return nil, nil, fmt.Errorf("decode findings object: %w", err)
 		}
 		for _, key := range []string{"findings", "issues", "results", "comments"} {
 			if v, ok := obj[key]; ok {
@@ -123,29 +184,69 @@ func ParseFindings(raw []byte) ([]Finding, error) {
 			}
 		}
 		if items == nil {
-			return nil, fmt.Errorf("no findings array in model output")
+			return nil, nil, fmt.Errorf("no findings array in model output")
 		}
 	}
 
 	findings := make([]Finding, 0, len(items))
-	for _, item := range items {
+	var dropped []Dropped
+	for i, item := range items {
 		var m map[string]any
-		if err := json.Unmarshal(item, &m); err != nil {
+		if err := json.Unmarshal(item, &m); err != nil || m == nil {
+			dropped = append(dropped, Dropped{
+				Reason: fmt.Sprintf("finding %d is not a JSON object", i+1),
+			})
 			continue
 		}
-		f := Finding{
-			File:       firstString(m, "file", "path", "filename"),
-			Line:       firstInt(m, "line", "line_number", "start_line", "new_line"),
-			Severity:   Severity(strings.ToLower(firstString(m, "severity", "priority", "level"))),
-			Category:   strings.ToLower(firstString(m, "category", "type", "kind")),
-			Confidence: firstFloat(m, "confidence", "score"),
-			Title:      firstString(m, "title", "summary", "message", "issue"),
-			Detail:     firstString(m, "detail", "details", "description", "body", "explanation"),
-			Fix:        firstString(m, "fix", "suggestion", "recommendation", "remediation"),
+		normalizeFindingAliases(m)
+		if err := validateFindingObject(m); err != nil {
+			dropped = append(dropped, Dropped{
+				Finding: findingFromMap(m),
+				Reason:  err.Error(),
+			})
+			continue
 		}
-		findings = append(findings, f)
+		findings = append(findings, findingFromMap(m))
 	}
-	return findings, nil
+	return findings, dropped, nil
+}
+
+// normalizeFindingAliases copies a recognized alias into its canonical field
+// when the canonical field is absent. It lowercases the closed enums (severity
+// and category) but performs no other coercion: type checking stays with the
+// schema validator.
+func normalizeFindingAliases(m map[string]any) {
+	for _, field := range findingFieldAliases {
+		if _, present := m[field.canonical]; present {
+			continue
+		}
+		for _, alias := range field.aliases {
+			if v, present := m[alias]; present {
+				m[field.canonical] = v
+				break
+			}
+		}
+	}
+	for _, key := range []string{"severity", "category"} {
+		if s, ok := m[key].(string); ok {
+			m[key] = strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+}
+
+// findingFromMap builds a Finding from a map that has already passed schema
+// validation. Type assertions are safe because the schema enforced them.
+func findingFromMap(m map[string]any) Finding {
+	return Finding{
+		File:       stringValue(m["file"]),
+		Line:       intValue(m["line"]),
+		Severity:   Severity(stringValue(m["severity"])),
+		Category:   stringValue(m["category"]),
+		Confidence: floatValue(m["confidence"]),
+		Title:      strings.TrimSpace(stringValue(m["title"])),
+		Detail:     strings.TrimSpace(stringValue(m["detail"])),
+		Fix:        strings.TrimSpace(stringValue(m["fix"])),
+	}
 }
 
 // Validate enforces the invariant that matters most: every finding points at a
@@ -317,6 +418,10 @@ type Verdict struct {
 	Reason   string
 	// BlockOn is the effective severity policy the decision was made under.
 	BlockOn string
+	// Waived counts findings a maintainer accepted. They are excluded from the
+	// decision: an accepted finding must not keep a pull request red or block an
+	// auto-merge.
+	Waived int
 }
 
 // Decide applies the repo's block_on policy. A model cannot approve code on
@@ -330,7 +435,15 @@ func Decide(findings []Finding, blockOn string) Verdict {
 	}
 
 	v := Verdict{Counts: map[Severity]int{}, BlockOn: blockOn}
+	considered := 0
 	for _, f := range findings {
+		if f.Waived {
+			// A waiver is a maintainer decision, not a severity fact: count it
+			// separately and keep it out of the decision entirely.
+			v.Waived++
+			continue
+		}
+		considered++
 		v.Counts[f.Severity]++
 		if severityRank(f.Severity) >= threshold {
 			v.Blocking++
@@ -341,7 +454,7 @@ func Decide(findings []Finding, blockOn string) Verdict {
 	case v.Blocking > 0:
 		v.Decision = "changes"
 		v.Reason = fmt.Sprintf("%d blocking issue(s) at or above %s severity", v.Blocking, blockOn)
-	case len(findings) > 0:
+	case considered > 0:
 		v.Decision = "suggestions"
 		v.Reason = "no blocking issues; minor findings only"
 	default:
@@ -352,7 +465,11 @@ func Decide(findings []Finding, blockOn string) Verdict {
 }
 
 // Blocking reports whether one finding meets the effective block_on policy.
+// A waived finding is never blocking, whatever its severity.
 func Blocking(f Finding, blockOn string) bool {
+	if f.Waived {
+		return false
+	}
 	rules := map[string]int{"none": 99, "critical": 4, "high": 3, "medium": 2, "low": 1}
 	threshold, ok := rules[blockOn]
 	if !ok {
@@ -402,58 +519,22 @@ func normalizeRepoConfig(rc *config.RepoConfig) *config.RepoConfig {
 	return rc
 }
 
-func firstString(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			switch t := v.(type) {
-			case string:
-				return strings.TrimSpace(t)
-			case json.Number:
-				return t.String()
-			}
-		}
-	}
-	return ""
+func stringValue(v any) string {
+	s, _ := v.(string)
+	return strings.TrimSpace(s)
 }
 
-func firstInt(m map[string]any, keys ...string) int {
-	for _, k := range keys {
-		v, ok := m[k]
-		if !ok {
-			continue
-		}
-		switch t := v.(type) {
-		case float64:
-			return int(t)
-		case int:
-			return t
-		case string:
-			var n int
-			if _, err := fmt.Sscanf(strings.TrimSpace(t), "%d", &n); err == nil {
-				return n
-			}
-		}
+func intValue(v any) int {
+	f, ok := v.(float64)
+	if !ok {
+		return 0
 	}
-	return 0
+	return int(f)
 }
 
-func firstFloat(m map[string]any, keys ...string) float64 {
-	for _, k := range keys {
-		v, ok := m[k]
-		if !ok {
-			continue
-		}
-		switch t := v.(type) {
-		case float64:
-			return t
-		case string:
-			var f float64
-			if _, err := fmt.Sscanf(strings.TrimSpace(t), "%g", &f); err == nil {
-				return f
-			}
-		}
-	}
-	return 0
+func floatValue(v any) float64 {
+	f, _ := v.(float64)
+	return f
 }
 
 func firstSentence(s string) string {

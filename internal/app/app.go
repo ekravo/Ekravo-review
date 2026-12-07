@@ -40,6 +40,16 @@ const (
 	// shutdownGrace bounds how long shutdown waits for in-flight work so a
 	// slow review cannot hang process exit.
 	shutdownGrace = 15 * time.Second
+	// maxReviewAttempts caps how many times one delivery runs when the review
+	// keeps exhausting its deadline. Three attempts at ten minutes each covers a
+	// genuinely slow repository without retrying a broken one forever.
+	maxReviewAttempts = 3
+	// requeueBaseDelay is the first backoff before a timed-out review is
+	// requeued; every further attempt doubles it.
+	requeueBaseDelay = 30 * time.Second
+	// maxRequeueDelay bounds the doubling so a misconfigured base cannot push
+	// the next attempt hours away.
+	maxRequeueDelay = 10 * time.Minute
 )
 
 type cachedConfig struct {
@@ -61,12 +71,21 @@ type App struct {
 
 	configs sync.Map
 
+	// ci memoises each head SHA's CI verdict across merge decisions. A nil gate
+	// (an App built by hand in a test) degrades to one gate per decision.
+	ci *ciGate
+
 	// bg tracks background tasks (the initial PR-state reconciliation) so Close
 	// and Run cannot release the store while they are still issuing queries.
 	bg sync.WaitGroup
 	// grace overrides shutdownGrace in tests so the incomplete-drain path is
 	// exercised without waiting the production timeout.
 	grace time.Duration
+	// reviewTimeout overrides reviewTimeout in tests so the timed-out-review
+	// requeue path is exercised without waiting ten minutes.
+	reviewTimeout time.Duration
+	// requeueDelay overrides requeueBaseDelay in tests for the same reason.
+	requeueDelay time.Duration
 	// reconcileFn overrides the PR-state reconciliation Run launches in the
 	// background. Tests use it to hold the tracked goroutine open across
 	// shutdown and prove Run waits for it.
@@ -112,6 +131,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		context:  ctxEngine,
 		pool:     queue.New(cfg.Bot.Workers, cfg.Bot.QueueSize, log),
 		metrics:  &server.Metrics{},
+		ci:       newCIGate(ciCacheTTL),
 	}, nil
 }
 
@@ -232,7 +252,24 @@ func (a *App) Run(ctx context.Context) error {
 		},
 		Ready:          func(ctx context.Context) error { return a.st.Ping(ctx) },
 		AvailableRepos: a.gh.ListRepos,
-		Store:          a.st,
+		TriggerReview: func(ctx context.Context, repo string, number int) error {
+			if !a.watching(ctx, repo) {
+				return fmt.Errorf("repository %s is not watched", repo)
+			}
+			if err := a.st.SetPRState(ctx, repo, number, "open"); err != nil {
+				a.log.Warn("could not record open PR state", "repo", repo, "pr", number, "err", err)
+			}
+			// A dashboard trigger is an explicit "review this again", so it forces
+			// past the unchanged-head shortcut the same way @handle recheck does.
+			if err := a.enqueuePR(repo, number, true); err != nil {
+				if errors.Is(err, queue.ErrFull) {
+					return server.ErrQueueFull
+				}
+				return err
+			}
+			return nil
+		},
+		Store: a.st,
 	})
 
 	errCh := make(chan error, 1)
@@ -331,6 +368,25 @@ func (a *App) reconcilePRStates(ctx context.Context) {
 	}
 }
 
+// droppedReasons counts dropped findings by reason for the machine block. It
+// is nil when nothing was dropped so the field stays out of the JSON, and a
+// blank reason is bucketed as "unspecified" so the counts always sum to the
+// dropped total.
+func droppedReasons(dropped []review.Dropped) map[string]int {
+	if len(dropped) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(dropped))
+	for _, d := range dropped {
+		reason := strings.TrimSpace(d.Reason)
+		if reason == "" {
+			reason = "unspecified"
+		}
+		out[reason]++
+	}
+	return out
+}
+
 // Metrics exposes counters (used by tests and operators).
 func (a *App) Metrics() *server.Metrics { return a.metrics }
 
@@ -362,14 +418,25 @@ func (a *App) watching(ctx context.Context, repo string) bool {
 }
 
 func (a *App) enqueuePR(repo string, number int, force bool) error {
+	return a.enqueuePRAttempt(repo, number, force, 1)
+}
+
+// enqueuePRAttempt queues one attempt of a review. attempt is 1 for the first
+// run and increments for every requeue of a review that ran out of time.
+func (a *App) enqueuePRAttempt(repo string, number int, force bool, attempt int) error {
 	key := fmt.Sprintf("%s#%d", repo, number)
 	err := a.pool.SubmitOrJoin(key, func(ctx context.Context) {
-		jobCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
+		jobCtx, cancel := context.WithTimeout(ctx, a.reviewDeadline())
 		defer cancel()
-		if err := a.ReviewPR(jobCtx, repo, number, force); err != nil {
-			a.metrics.Failures.Add(1)
-			a.log.Error("review failed", "repo", repo, "pr", number, "err", err)
+		err := a.ReviewPR(jobCtx, repo, number, force)
+		if err == nil {
+			return
 		}
+		a.metrics.Failures.Add(1)
+		if a.requeueTimedOut(ctx, repo, number, force, attempt, err) {
+			return
+		}
+		a.log.Error("review failed", "repo", repo, "pr", number, "attempt", attempt, "err", err)
 	})
 	if err != nil {
 		a.log.Warn("review could not be queued", "key", key, "err", err)
@@ -377,7 +444,93 @@ func (a *App) enqueuePR(repo string, number int, force bool) error {
 	return err
 }
 
-func (a *App) enqueueCommand(ctx context.Context, repo string, number int, command string) error {
+// reviewDeadline is how long one review attempt may run.
+func (a *App) reviewDeadline() time.Duration {
+	if a.reviewTimeout > 0 {
+		return a.reviewTimeout
+	}
+	return reviewTimeout
+}
+
+// requeueBackoff is how long to wait before the attempt after attempt. The
+// first requeue waits requeueBaseDelay and every further one doubles it, up to
+// maxRequeueDelay.
+func (a *App) requeueBackoff(attempt int) time.Duration {
+	base := a.requeueDelay
+	if base <= 0 {
+		base = requeueBaseDelay
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := base
+	for i := 1; i < attempt; i++ {
+		delay *= 2
+		if delay >= maxRequeueDelay {
+			return maxRequeueDelay
+		}
+	}
+	return delay
+}
+
+// requeueTimedOut requeues a review that exhausted its deadline and reports
+// whether it did. The requeue is scheduled off the worker that just finished so
+// the PR's queue key is released before the retry is submitted.
+func (a *App) requeueTimedOut(parent context.Context, repo string, number int, force bool, attempt int, err error) bool {
+	delay, ok := a.requeueAfter(err, attempt, parent.Err())
+	if !ok {
+		if isDeadlineExceeded(err) {
+			a.log.Error("review timed out and will not be retried",
+				"repo", repo, "pr", number, "attempt", attempt, "max_attempts", maxReviewAttempts)
+		}
+		return false
+	}
+	a.log.Warn("review timed out; requeueing with backoff",
+		"repo", repo, "pr", number, "attempt", attempt,
+		"next_attempt", attempt+1, "delay", delay.String())
+	go func() {
+		t := time.NewTimer(delay)
+		defer t.Stop()
+		select {
+		case <-parent.Done():
+			// Shutdown (or an operator stop) must not resurrect work that was
+			// deliberately dropped.
+			a.log.Info("timed-out review requeue cancelled", "repo", repo, "pr", number)
+			return
+		case <-t.C:
+		}
+		if err := a.enqueuePRAttempt(repo, number, force, attempt+1); err != nil {
+			a.log.Warn("timed-out review could not be requeued",
+				"repo", repo, "pr", number, "attempt", attempt+1, "err", err)
+		}
+	}()
+	return true
+}
+
+// requeueAfter reports whether a failed attempt may be requeued and after how
+// long. Only a run that exhausted its deadline is retried: a cancelled run has
+// no useful retry, and a cancelled parent means shutdown. Attempts are capped
+// at maxReviewAttempts.
+func (a *App) requeueAfter(err error, attempt int, parentErr error) (time.Duration, bool) {
+	if !isDeadlineExceeded(err) {
+		return 0, false
+	}
+	if parentErr != nil {
+		return 0, false
+	}
+	if attempt >= maxReviewAttempts {
+		return 0, false
+	}
+	return a.requeueBackoff(attempt), true
+}
+
+// isDeadlineExceeded reports whether err is a run that ran out of time rather
+// than one that was cancelled.
+func isDeadlineExceeded(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded)
+}
+
+func (a *App) enqueueCommand(ctx context.Context, repo string, number int, command, actor string) error {
 	// review/recheck run the same ReviewPR path as webhook deliveries, so they
 	// must share the PR's queue key: two concurrent reviews of one PR race on
 	// deletePrevious and the stored review row.
@@ -396,7 +549,7 @@ func (a *App) enqueueCommand(ctx context.Context, repo string, number int, comma
 	err := a.pool.SubmitUnique(key, func(ctx context.Context) {
 		jobCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 		defer cancel()
-		if err := a.HandleCommand(jobCtx, repo, number, command); err != nil {
+		if err := a.handleCommandAs(jobCtx, repo, number, command, actor); err != nil {
 			a.metrics.Failures.Add(1)
 			a.log.Error("command failed", "repo", repo, "pr", number, "command", command, "err", err)
 		}
@@ -447,7 +600,7 @@ func (a *App) handleCommand(ctx context.Context, repo string, number int, comman
 		_ = a.commandReply(ctx, repo, number, rejectionMessage(a.cfg.Bot.Handle, reason))
 		return nil
 	}
-	return a.enqueueCommand(ctx, repo, number, command)
+	return a.enqueueCommand(ctx, repo, number, command, sender.Login)
 }
 
 // watermarkPath is the file polling mode uses for its persisted watermark and
@@ -545,16 +698,41 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		return err
 	}
 
-	parsed := a.parseFiles(files, rc)
+	parsed, cov := a.parseFiles(files, rc)
 	if len(parsed) == 0 {
-		a.log.Info("no reviewable files", "repo", repo, "pr", number)
+		a.log.Info("no reviewable files", "repo", repo, "pr", number,
+			"removed", cov.Removed, "ignored", cov.Ignored, "unparsable", cov.Unparsable)
+		// Nothing was reviewed, but silence is not a status: an agent waiting
+		// for a machine block would wait forever. Emit the contract with
+		// status "incomplete" so the reader knows this is not a pass.
+		reason := "no_reviewable_files"
+		if len(files) == 0 {
+			reason = review.ReasonEmptyDiff
+		}
+		if _, err := a.postReview(ctx, repo, pr, force, githubx.ReviewRequest{
+			CommitID: pr.Head.SHA,
+			Body:     review.IncompleteBlock(number, repo, reason),
+			Event:    "COMMENT",
+		}); err != nil {
+			// A PR with nothing to review must not fail the queue: the record
+			// below still marks the head as handled.
+			a.log.Warn("could not post empty-diff machine block",
+				"repo", repo, "pr", number, "reason", reason, "err", err)
+		}
 		return a.st.SaveReview(ctx, &store.Review{
 			Repo: repo, PR: number, HeadSHA: pr.Head.SHA, Verdict: "skipped",
 		})
 	}
 
 	meta := metaOf(pr)
-	truncated := len(files) > a.cfg.Bot.MaxFiles
+	// A verdict computed on part of a diff is not a verdict on the PR, so any
+	// file or hunk the review did not see makes the machine status incomplete.
+	truncated := len(files) > a.cfg.Bot.MaxFiles || cov.Incomplete()
+	if cov.Removed+cov.Ignored+cov.Unparsable+cov.Skipped > 0 || cov.LinesTrunc {
+		a.log.Info("review coverage", "repo", repo, "pr", number,
+			"removed", cov.Removed, "ignored", cov.Ignored, "unparsable", cov.Unparsable,
+			"skipped", cov.Skipped, "lines_truncated", cov.LinesTrunc, "truncated", truncated)
+	}
 	manifest := manifestOf(parsed)
 	system := review.SystemPrompt(rc)
 	if a.contextConfig().LearningsEnabled() {
@@ -575,7 +753,11 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	var priorOpen, carried, touchedResolved []review.Finding
 	if incremental {
 		priorOpen = priorFindings(prior)
-		carried, touchedResolved = carryForward(priorOpen, parsed, rc.BlockOn)
+		var head headTree
+		if len(priorOpen) > 0 {
+			head = a.headTree(ctx, repo, pr.Head.SHA)
+		}
+		carried, touchedResolved = carryForward(priorOpen, parsed, head, rc.BlockOn)
 	}
 
 	var findings []review.Finding
@@ -633,7 +815,7 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		promptTokens += res.Usage.PromptTokens
 		completionTokens += res.Usage.CompletionTokens
 
-		parsedFindings, err := review.ParseFindings(res.Raw)
+		parsedFindings, parseDrops, err := review.ParseFindings(res.Raw)
 		if err != nil {
 			failed++
 			partial = true
@@ -643,11 +825,12 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		}
 		kept, drops := review.Validate(parsedFindings, parsed, rc.MaxFindings)
 		findings = append(findings, kept...)
+		dropped = append(dropped, parseDrops...)
 		dropped = append(dropped, drops...)
 
 		a.log.Info("section reviewed",
 			"repo", repo, "pr", number, "section", i+1, "of", len(sections),
-			"model", res.Model, "findings", len(kept), "dropped", len(drops))
+			"model", res.Model, "findings", len(kept), "dropped", len(parseDrops)+len(drops))
 	}
 
 	if failed == len(sections) {
@@ -672,8 +855,13 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	findings = mergeCarried(findings, carried)
 	var resolvedList []string
 	if incremental {
-		resolvedList = resolvedIDs(priorOpen, findings, parsed, touchedResolved)
+		resolvedList = resolvedFingerprints(priorOpen, findings, parsed, touchedResolved)
 	}
+
+	// Waivers are durable across rounds: a finding a maintainer accepted must
+	// not block the verdict or an auto-merge, but it stays in the summary so the
+	// acceptance is visible and reviewable.
+	findings = a.applyStoredWaivers(ctx, repo, number, findings)
 
 	// Sort by severity before choosing inline comments, so the 50-comment
 	// budget goes to the most important findings, not the first files.
@@ -689,23 +877,24 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	comments := inlineComments(findings)
 
 	summary := review.Summary(review.SummaryInput{
-		Meta:         meta,
-		Findings:     findings,
-		Verdict:      verdict,
-		Dropped:      len(dropped),
-		Model:        modelUsed,
-		Handle:       a.cfg.Bot.Handle,
-		Truncated:    truncated,
-		Failed:       failed,
-		Sections:     len(sections),
-		Incremental:  incremental,
-		SinceSHA:     since,
-		ResolvedIDs:  resolvedList,
-		InlinePosted: len(comments),
-		Commit:       pr.Head.SHA,
-		Duration:     time.Since(started),
-		RepoURL:      a.cfg.Bot.RepoURL,
-		Now:          started,
+		Meta:           meta,
+		Findings:       findings,
+		Verdict:        verdict,
+		Dropped:        len(dropped),
+		DroppedReasons: droppedReasons(dropped),
+		Model:          modelUsed,
+		Handle:         a.cfg.Bot.Handle,
+		Truncated:      truncated,
+		Failed:         failed,
+		Sections:       len(sections),
+		Incremental:    incremental,
+		SinceSHA:       since,
+		ResolvedIDs:    resolvedList,
+		InlinePosted:   len(comments),
+		Commit:         pr.Head.SHA,
+		Duration:       time.Since(started),
+		RepoURL:        a.cfg.Bot.RepoURL,
+		Now:            started,
 	})
 	if len(summary) > maxBodyChars {
 		summary = clampBody(summary)
@@ -731,6 +920,10 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	}); err != nil {
 		return err
 	}
+
+	// The JSON blob above is the compatibility record; the lifecycle tables are
+	// the durable per-finding history keyed by fingerprint.
+	a.recordFindingRound(ctx, repo, number, pr.Head.SHA, findings)
 
 	if a.maybeAutoMerge(ctx, repo, pr, verdict, partial) {
 		if err := a.st.MarkMerged(ctx, repo, number, pr.Head.SHA); err != nil {
@@ -758,14 +951,45 @@ func (a *App) reportReviewFailure(ctx context.Context, repo string, number int, 
 }
 
 // canAutoMerge is deliberately strict: an approving review of the exact same
-// commit, an open non-draft PR, and GitHub reporting it mergeable and clean.
-func canAutoMerge(pr *githubx.PullRequest, sha string) bool {
+// commit, an open non-draft PR, GitHub reporting it mergeable and clean, and a
+// green CI verdict for that commit.
+func canAutoMerge(pr *githubx.PullRequest, sha string, ci githubx.CIState) bool {
 	return pr != nil &&
 		pr.State == "open" &&
 		!pr.Draft &&
 		pr.Head.SHA == sha &&
 		pr.Mergeable != nil && *pr.Mergeable &&
-		pr.MergeableState == "clean"
+		pr.MergeableState == "clean" &&
+		ciAllowsMerge(ci)
+}
+
+// ciAllowsMerge reports whether a CI verdict permits an auto-merge. Only an
+// explicitly green commit passes: a pending run may still fail, and a state
+// this client does not recognise must never be treated as green. CIStateNone
+// (the repository reports no statuses and no check runs) passes because there
+// is no CI to wait for; blocking on it would break every repository without
+// checks.
+func ciAllowsMerge(ci githubx.CIState) bool {
+	switch ci {
+	case githubx.CIStateSuccess, githubx.CIStateNone:
+		return true
+	}
+	return false
+}
+
+// headCI returns the combined CI verdict for sha, asking GitHub at most once
+// per SHA per gate.
+func (a *App) headCI(ctx context.Context, gate *ciGate, repo, sha string) (githubx.CIStatus, error) {
+	key := strings.ToLower(repo) + "@" + sha
+	if status, ok := gate.get(key); ok {
+		return status, nil
+	}
+	status, err := a.gh.GetCommitCI(ctx, repo, sha)
+	if err != nil {
+		return githubx.CIStatus{}, err
+	}
+	gate.put(key, status)
+	return status, nil
 }
 
 func autoMergeEligible(verdict review.Verdict, partial bool) bool {
@@ -783,8 +1007,28 @@ func (a *App) maybeAutoMerge(ctx context.Context, repo string, pr *githubx.PullR
 	}
 
 	current := pr
+	gate := a.ci
+	if gate == nil {
+		// An App built by hand (a test, an embedder) gets a gate that lives for
+		// this decision only.
+		gate = newCIGate(ciCacheTTL)
+	}
+	ci, err := a.headCI(ctx, gate, repo, pr.Head.SHA)
+	if err != nil {
+		// Failing closed: a verdict the bot could not read is not a green one.
+		a.log.Warn("auto-merge skipped: could not read the head commit's CI status",
+			"repo", repo, "pr", pr.Number, "sha", pr.Head.SHA, "err", err)
+		return false
+	}
+	if !ciAllowsMerge(ci.State) {
+		a.log.Info("auto-merge skipped: CI is not green",
+			"repo", repo, "pr", pr.Number, "sha", pr.Head.SHA, "ci", ci.State,
+			"failing", ci.Failing, "pending", ci.Pending)
+		return false
+	}
+
 	for attempt := 0; attempt < 3; attempt++ {
-		if canAutoMerge(current, pr.Head.SHA) {
+		if canAutoMerge(current, pr.Head.SHA, ci.State) {
 			break
 		}
 		// GitHub computes mergeability asynchronously; give it a moment.
@@ -807,7 +1051,7 @@ func (a *App) maybeAutoMerge(ctx context.Context, repo string, pr *githubx.PullR
 		return false
 	}
 
-	if !canAutoMerge(current, pr.Head.SHA) {
+	if !canAutoMerge(current, pr.Head.SHA, ci.State) {
 		a.log.Info("auto-merge skipped: PR is not mergeable",
 			"repo", repo, "pr", pr.Number, "state", current.MergeableState)
 		return false
@@ -842,11 +1086,17 @@ func (a *App) postReview(ctx context.Context, repo string, pr *githubx.PullReque
 }
 
 // createReview posts the review, relaxing the request when GitHub rejects the
-// inline comments or the gating event.
+// inline comments or the gating event. When the batched review is rejected but
+// the summary-only retry succeeds, every inline comment is posted individually
+// so a single bad anchor cannot discard the whole set of comments.
 func (a *App) createReview(ctx context.Context, repo string, number int, req githubx.ReviewRequest) (int64, error) {
+	comments := req.Comments
+	fallback := false
+
 	reviewID, err := a.gh.CreateReview(ctx, repo, number, req)
-	if err != nil && len(req.Comments) > 0 {
+	if err != nil && len(comments) > 0 {
 		a.log.Warn("inline comments rejected; retrying with summary only", "repo", repo, "pr", number, "err", err)
+		fallback = true
 		req.Comments = nil
 		reviewID, err = a.gh.CreateReview(ctx, repo, number, req)
 	}
@@ -858,7 +1108,38 @@ func (a *App) createReview(ctx context.Context, repo string, number int, req git
 	if err != nil {
 		return 0, fmt.Errorf("create review: %w", err)
 	}
+
+	if fallback {
+		posted := a.postInlineComments(ctx, repo, number, req.CommitID, comments)
+		if posted < len(comments) {
+			a.log.Warn("inline comments only partially posted",
+				"repo", repo, "pr", number, "posted", posted, "attempted", len(comments))
+		} else {
+			a.log.Info("inline comments posted individually",
+				"repo", repo, "pr", number, "posted", posted)
+		}
+	}
 	return reviewID, nil
+}
+
+// postInlineComments posts each comment on its own and returns how many
+// succeeded. Failures are logged per comment and never abort the review: the
+// summary has already been posted, so the best-effort contract is to keep the
+// comments that GitHub accepts and make the partial result observable.
+func (a *App) postInlineComments(ctx context.Context, repo string, number int, commitID string, comments []githubx.ReviewComment) int {
+	posted := 0
+	for _, c := range comments {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, err := a.gh.CreateReviewComment(ctx, repo, number, commitID, c); err != nil {
+			a.log.Warn("could not post inline comment",
+				"repo", repo, "pr", number, "path", c.Path, "line", c.Line, "err", err)
+			continue
+		}
+		posted++
+	}
+	return posted
 }
 
 // inlineComments selects the findings that get an inline comment. Carried
@@ -922,31 +1203,96 @@ func (a *App) diffFor(ctx context.Context, repo string, pr *githubx.PullRequest,
 	return files, false, "", nil
 }
 
-func (a *App) parseFiles(files []githubx.ChangedFile, rc *config.RepoConfig) []*diff.File {
+// fileCoverage records what a review pass did not look at, so the review can
+// say so instead of reporting a pass on part of the diff.
+type fileCoverage struct {
+	Removed    int  // files the PR deletes: nothing left to review
+	Unparsable int  // patches that were empty (binary or rename-only) or unreadable
+	Ignored    int  // files excluded by the ignore patterns
+	Skipped    int  // files dropped by the MaxFiles limit
+	LinesTrunc bool // a hunk was cut by MaxLinesPerFile
+}
+
+// Incomplete reports whether part of the diff went unreviewed for a reason
+// that must keep the machine status at incomplete. Deleted and ignored files
+// are counted for the log but cannot hide a defect: there is nothing in them
+// to review.
+func (c fileCoverage) Incomplete() bool {
+	return c.Unparsable > 0 || c.Skipped > 0 || c.LinesTrunc
+}
+
+func (a *App) parseFiles(files []githubx.ChangedFile, rc *config.RepoConfig) ([]*diff.File, fileCoverage) {
 	patterns := append(append([]string{}, a.cfg.Bot.IgnorePatterns...), rc.IgnorePatterns...)
 	out := make([]*diff.File, 0, len(files))
+	var cov fileCoverage
 
 	for _, cf := range files {
-		if cf.Status == "removed" || strings.TrimSpace(cf.Patch) == "" {
+		if cf.Status == "removed" {
+			cov.Removed++
 			continue
 		}
 		if ignored(cf.Filename, patterns) {
+			cov.Ignored++
 			continue
 		}
 		if len(out) >= a.cfg.Bot.MaxFiles {
-			a.log.Warn("file limit reached; remaining files not reviewed",
-				"limit", a.cfg.Bot.MaxFiles, "skipped", len(files)-len(out))
-			break
+			cov.Skipped++
+			continue
+		}
+		if strings.TrimSpace(cf.Patch) == "" {
+			// Binary files and pure renames carry no patch, so nothing in them
+			// is reviewed; count them rather than pretending they passed.
+			cov.Unparsable++
+			a.log.Debug("no patch to review", "file", cf.Filename, "status", cf.Status)
+			continue
 		}
 		f, err := diff.ParseFilePatch(cf.Filename, cf.Status, cf.Patch)
 		if err != nil {
+			cov.Unparsable++
 			a.log.Warn("could not parse file patch", "file", cf.Filename, "err", err)
 			continue
 		}
-		trimLines(f, a.cfg.Bot.MaxLinesPerFile)
+		// GitHub reports a rename's source path only on the file record, not in
+		// the patch, so fill it in for carry-forward to follow the rename.
+		if f.OldPath == "" && cf.PreviousFilename != "" && cf.PreviousFilename != cf.Filename {
+			f.OldPath = cf.PreviousFilename
+		}
+		if trimLines(f, a.cfg.Bot.MaxLinesPerFile) {
+			cov.LinesTrunc = true
+		}
 		out = append(out, f)
 	}
-	return out
+	if cov.Skipped > 0 {
+		a.log.Warn("file limit reached; remaining files not reviewed",
+			"limit", a.cfg.Bot.MaxFiles, "skipped", cov.Skipped)
+	}
+	return out, cov
+}
+
+// headTree lists the paths that exist at sha so carryForward can tell a file
+// the incremental diff did not touch from a file the PR deleted or renamed
+// away. It returns nil when the tree cannot be read or GitHub truncated the
+// listing: absence from an unknown or partial tree is not proof of deletion,
+// and a listing failure must never resolve a blocker.
+func (a *App) headTree(ctx context.Context, repo, sha string) headTree {
+	res, err := a.gh.ListTreeResult(ctx, repo, sha)
+	if err != nil {
+		a.log.Warn("could not list the head tree; carrying findings whose files are missing from the diff",
+			"repo", repo, "sha", sha, "err", err)
+		return nil
+	}
+	if res.Truncated {
+		a.log.Warn("head tree listing is truncated; carrying findings whose files are missing from the diff",
+			"repo", repo, "sha", sha)
+		return nil
+	}
+	tree := make(headTree, len(res.Entries))
+	for _, e := range res.Entries {
+		if !e.Dir {
+			tree[e.Path] = true
+		}
+	}
+	return tree
 }
 
 // batchChunks groups consecutive per-file chunks into sections that fit the
@@ -974,14 +1320,20 @@ func batchChunks(chunks []diff.Chunk, maxChars int) [][]diff.Chunk {
 	return out
 }
 
-func trimLines(f *diff.File, max int) {
+// trimLines cuts a file's hunks down to max lines and reports whether it cut
+// anything, so the caller can mark the review incomplete instead of silently
+// reviewing part of a file. Counts are recomputed for a sliced hunk so line
+// anchors stay correct.
+func trimLines(f *diff.File, max int) bool {
 	if max <= 0 {
-		return
+		return false
 	}
+	truncated := false
 	count := 0
 	kept := f.Hunks[:0]
 	for _, h := range f.Hunks {
 		if count >= max {
+			truncated = true
 			break
 		}
 		remaining := max - count
@@ -996,11 +1348,13 @@ func trimLines(f *diff.File, max int) {
 					h.NewCount++
 				}
 			}
+			truncated = true
 		}
 		count += len(h.Lines)
 		kept = append(kept, h)
 	}
 	f.Hunks = kept
+	return truncated
 }
 
 func ignored(name string, patterns []string) bool {
@@ -1043,8 +1397,17 @@ func (a *App) repoConfig(ctx context.Context, repo string) *config.RepoConfig {
 	return rc
 }
 
-// HandleCommand executes @bot review|explain|summarize|recheck|learn|forget|learnings.
+// HandleCommand executes @bot review|explain|summarize|recheck|learn|forget|learnings|waive.
+// It runs without a sender identity, so commands that record who acted (waive)
+// attribute the action to "unknown"; the transport path uses
+// handleCommandAs, which carries the authenticated login.
 func (a *App) HandleCommand(ctx context.Context, repo string, number int, command string) error {
+	return a.handleCommandAs(ctx, repo, number, command, "")
+}
+
+// handleCommandAs is HandleCommand with the authenticated sender, so a command
+// that records who acted persists a real login.
+func (a *App) handleCommandAs(ctx context.Context, repo string, number int, command, actor string) error {
 	fields := strings.Fields(command)
 	if len(fields) == 0 {
 		return fmt.Errorf("empty command")
@@ -1096,6 +1459,8 @@ func (a *App) HandleCommand(ctx context.Context, repo string, number int, comman
 			fmt.Fprintf(&b, "- `%d` [%s] %s\n", l.ID, state, l.Text)
 		}
 		return a.commandReply(ctx, repo, number, b.String())
+	case "waive":
+		return a.waiveFinding(ctx, repo, number, args, actor)
 	default:
 		return fmt.Errorf("unknown command %q", cmd)
 	}
@@ -1116,7 +1481,7 @@ func (a *App) commandResponse(ctx context.Context, repo string, number int, comm
 	if err != nil {
 		return err
 	}
-	parsed := a.parseFiles(files, rc)
+	parsed, _ := a.parseFiles(files, rc)
 
 	var b strings.Builder
 	for _, f := range parsed {
