@@ -47,6 +47,7 @@ with `WEBHOOK_SECRET`) and reads `X-GitHub-Delivery` for deduplication and
 | `401 Unauthorized` | Missing or invalid signature (also when `WEBHOOK_SECRET` is unset). |
 | `405 Method Not Allowed` | Not a POST. |
 | `413 Request Entity Too Large` | Body over 5 MiB. |
+| `429 Too Many Requests` | The per-client webhook bucket is empty: `{"error":"rate limited"}` with a positive `Retry-After` in seconds. The delivery is not remembered, so GitHub's retry is accepted once the bucket refills. |
 | `503 Service Unavailable` | Worker queue full. Sends `Retry-After: 30` so GitHub redelivers. |
 
 ### `GET /healthz`
@@ -201,13 +202,52 @@ pull request up from the stored review, enqueues a forced review, and answers
 for a malformed id, `405` for any method other than POST, `503` with
 `Retry-After` when the worker queue is full.
 
+### `POST /api/reviews`
+
+Manual trigger: review one pull request on demand, for a caller that has no
+stored review row yet. Body:
+
+```json
+{ "repo": "owner/name", "pr": 3, "head_sha": "abc1234" }
+```
+
+`head_sha` is optional (`number` is accepted as an alias for `pr`). The
+repository must be an exact `owner/name` and the number must be positive;
+anything else is `400 {"error":"repo and pr are required"}`. A `head_sha` that is
+not 7-64 hexadecimal characters is `400 {"error":"invalid head_sha"}`. The
+review is queued on the same worker pool as a webhook delivery, so it cannot run
+concurrently with another review of the same pull request.
+
+```json
+{
+  "queued": true,
+  "review_id": 4,
+  "repo": "owner/name",
+  "pr": 3,
+  "head_sha": "abc1234"
+}
+```
+
+`review_id` identifies the queued request, not a stored review row: the row is
+written when the review completes and is reachable through
+`GET /api/reviews?repo=owner/name&pr=3`.
+
+| Status | Meaning |
+|---|---|
+| `202 Accepted` | Queued. |
+| `400 Bad Request` | Invalid body, repository, number, or `head_sha`. |
+| `401 Unauthorized` | Missing or invalid dashboard credential. |
+| `403 Forbidden` | Cross-origin state-changing request. |
+| `404 Not Found` | The dashboard is disabled. |
+| `405 Method Not Allowed` | Any method other than POST. |
+| `409 Conflict` | A review of that head SHA is already queued or running: `{"error":"review already queued for this head"}`. |
+| `429 Too Many Requests` | The write rate limit is exhausted (see below). |
+| `503 Service Unavailable` | The worker queue is full (`Retry-After: 30`), or the trigger is not wired. |
+
 ### `POST /api/review`
 
-Same trigger for a caller that has no stored review yet. Body
-`{"repo":"owner/name","pr":3}` (`number` is accepted as an alias for `pr`). The
-repository must be an exact `owner/name` and the number must be positive;
-anything else is `400 {"error":"repo and pr are required"}`. Returns `202` on
-success.
+Legacy alias for `POST /api/reviews` with the same body and responses. It is
+kept so existing scripts keep working.
 
 Both trigger routes require the normal dashboard credential, are subject to the
 CSRF origin check, and count against the write rate limit below.
@@ -217,11 +257,17 @@ CSRF origin check, and count against the write rate limit below.
 Every state-changing dashboard request (`POST`, `PUT`, `PATCH`, `DELETE`) spends
 one token from a per-client-address token bucket after authentication. An empty
 bucket answers `429 {"error":"rate limited"}` with a positive `Retry-After` in
-seconds. Reads, `/metrics`, `/api/health`, `/healthz` and `/readyz` are never
-rate-limited, so monitoring and diagnosis keep working during an abuse burst.
-Bot commands are limited the same way, keyed by the commenter's GitHub login; a
-command over budget is dropped (the delivery still answers `202` so GitHub does
-not redeliver it) and `ekravo_review_rate_limited_total` is incremented.
+seconds. Signed webhook deliveries spend from a separate per-client-address
+bucket and are refused the same way. Reads, `/metrics`, `/api/health`,
+`/healthz` and `/readyz` are never rate-limited, so monitoring and diagnosis
+keep working during an abuse burst. Bot commands are limited the same way,
+keyed by the commenter's GitHub login; a command over budget is dropped (the
+delivery still answers `202` so GitHub does not redeliver it) and
+`ekravo_review_rate_limited_total` is incremented.
+
+The bucket refills at `RATE_LIMIT_PER_MINUTE` tokens per second/60 up to a burst
+of `RATE_LIMIT_BURST`; `RATE_LIMIT_ENABLED=false` switches it off. Every refusal,
+from any of the three buckets, increments `ekravo_review_rate_limited_total`.
 
 ### `GET /api/runtime`
 

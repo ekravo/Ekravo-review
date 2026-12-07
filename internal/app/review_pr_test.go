@@ -67,6 +67,9 @@ type githubStub struct {
 	// blockGetPR makes GET /pulls/7 hang until the request context ends, so a
 	// test can drive a review into its deadline.
 	blockGetPR bool
+	// failGetPRStatus makes GET /pulls/7 answer that HTTP status, so a test can
+	// drive a review into a transient GitHub failure.
+	failGetPRStatus int
 }
 
 func newGitHubStub() *githubStub {
@@ -135,6 +138,12 @@ func (g *githubStub) handler() http.Handler {
 			writeJSON(map[string]any{"total_count": len(g.checkRuns), "check_runs": g.checkRuns})
 		case r.Method == http.MethodGet && path == "/repos/o/r/pulls/7":
 			g.getPRs++
+			if g.failGetPRStatus != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(g.failGetPRStatus)
+				_, _ = w.Write([]byte(`{"message":"upstream exploded"}`))
+				return
+			}
 			writeJSON(g.pr)
 		case r.Method == http.MethodGet && path == "/repos/o/r/pulls/7/files":
 			if page := r.URL.Query().Get("page"); page != "" && page != "1" {
@@ -325,6 +334,13 @@ func (g *githubStub) setBlockGetPR(block bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.blockGetPR = block
+}
+
+// setFailGetPR makes every GET /pulls/7 answer status.
+func (g *githubStub) setFailGetPR(status int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.failGetPRStatus = status
 }
 
 func (g *githubStub) blocksGetPR() bool {

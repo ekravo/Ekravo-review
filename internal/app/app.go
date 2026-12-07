@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	pathpkg "path"
 	"path/filepath"
 	"sort"
@@ -41,10 +42,11 @@ const (
 	// slow review cannot hang process exit.
 	shutdownGrace = 15 * time.Second
 	// maxReviewAttempts caps how many times one delivery runs when the review
-	// keeps exhausting its deadline. Three attempts at ten minutes each covers a
-	// genuinely slow repository without retrying a broken one forever.
+	// keeps failing transiently (a GitHub 5xx, a rate limit, or its deadline).
+	// Three attempts at ten minutes each covers a genuinely slow repository
+	// without retrying a broken one forever.
 	maxReviewAttempts = 3
-	// requeueBaseDelay is the first backoff before a timed-out review is
+	// requeueBaseDelay is the first backoff before a transiently failed review is
 	// requeued; every further attempt doubles it.
 	requeueBaseDelay = 30 * time.Second
 	// maxRequeueDelay bounds the doubling so a misconfigured base cannot push
@@ -86,6 +88,14 @@ type App struct {
 	reviewTimeout time.Duration
 	// requeueDelay overrides requeueBaseDelay in tests for the same reason.
 	requeueDelay time.Duration
+
+	// triggerMu guards triggerSeq and triggerHeads, the bookkeeping behind
+	// POST /api/reviews: the id assigned to each queued request and the head SHA
+	// it was for, so a duplicate request for the same commit is refused with 409
+	// instead of queueing a second run.
+	triggerMu    sync.Mutex
+	triggerSeq   int64
+	triggerHeads map[string]string
 	// reconcileFn overrides the PR-state reconciliation Run launches in the
 	// background. Tests use it to hold the tracked goroutine open across
 	// shutdown and prove Run waits for it.
@@ -253,24 +263,8 @@ func (a *App) Run(ctx context.Context) error {
 		Ready:          func(ctx context.Context) error { return a.st.Ping(ctx) },
 		AvailableRepos: a.gh.ListRepos,
 		QueueDepth:     a.pool.Inflight,
-		TriggerReview: func(ctx context.Context, repo string, number int) error {
-			if !a.watching(ctx, repo) {
-				return fmt.Errorf("repository %s is not watched", repo)
-			}
-			if err := a.st.SetPRState(ctx, repo, number, "open"); err != nil {
-				a.log.Warn("could not record open PR state", "repo", repo, "pr", number, "err", err)
-			}
-			// A dashboard trigger is an explicit "review this again", so it forces
-			// past the unchanged-head shortcut the same way @handle recheck does.
-			if err := a.enqueuePR(repo, number, true); err != nil {
-				if errors.Is(err, queue.ErrFull) {
-					return server.ErrQueueFull
-				}
-				return err
-			}
-			return nil
-		},
-		Store: a.st,
+		TriggerReview:  a.TriggerReview,
+		Store:          a.st,
 	})
 
 	errCh := make(chan error, 1)
@@ -434,7 +428,7 @@ func (a *App) enqueuePRAttempt(repo string, number int, force bool, attempt int)
 			return
 		}
 		a.metrics.Failures.Add(1)
-		if a.requeueTimedOut(ctx, repo, number, force, attempt, err) {
+		if a.requeueFailed(ctx, repo, number, force, attempt, err) {
 			return
 		}
 		a.log.Error("review failed", "repo", repo, "pr", number, "attempt", attempt, "err", err)
@@ -474,20 +468,21 @@ func (a *App) requeueBackoff(attempt int) time.Duration {
 	return delay
 }
 
-// requeueTimedOut requeues a review that exhausted its deadline and reports
-// whether it did. The requeue is scheduled off the worker that just finished so
-// the PR's queue key is released before the retry is submitted.
-func (a *App) requeueTimedOut(parent context.Context, repo string, number int, force bool, attempt int, err error) bool {
+// requeueFailed requeues a review that failed transiently and reports whether
+// it did. The requeue is scheduled off the worker that just finished so the
+// PR's queue key is released before the retry is submitted.
+func (a *App) requeueFailed(parent context.Context, repo string, number int, force bool, attempt int, err error) bool {
 	delay, ok := a.requeueAfter(err, attempt, parent.Err())
 	if !ok {
-		if isDeadlineExceeded(err) {
-			a.log.Error("review timed out and will not be retried",
-				"repo", repo, "pr", number, "attempt", attempt, "max_attempts", maxReviewAttempts)
+		if isTransientFailure(err) {
+			a.log.Error("review failed transiently and will not be retried",
+				"repo", repo, "pr", number, "attempt", attempt,
+				"max_attempts", maxReviewAttempts, "reason", failureReason(err), "err", err)
 		}
 		return false
 	}
-	a.log.Warn("review timed out; requeueing with backoff",
-		"repo", repo, "pr", number, "attempt", attempt,
+	a.log.Warn("review failed transiently; requeueing with backoff",
+		"repo", repo, "pr", number, "attempt", attempt, "reason", failureReason(err),
 		"next_attempt", attempt+1, "delay", delay.String())
 	go func() {
 		t := time.NewTimer(delay)
@@ -496,12 +491,12 @@ func (a *App) requeueTimedOut(parent context.Context, repo string, number int, f
 		case <-parent.Done():
 			// Shutdown (or an operator stop) must not resurrect work that was
 			// deliberately dropped.
-			a.log.Info("timed-out review requeue cancelled", "repo", repo, "pr", number)
+			a.log.Info("transient review requeue cancelled", "repo", repo, "pr", number)
 			return
 		case <-t.C:
 		}
 		if err := a.enqueuePRAttempt(repo, number, force, attempt+1); err != nil {
-			a.log.Warn("timed-out review could not be requeued",
+			a.log.Warn("transient review could not be requeued",
 				"repo", repo, "pr", number, "attempt", attempt+1, "err", err)
 		}
 	}()
@@ -509,14 +504,15 @@ func (a *App) requeueTimedOut(parent context.Context, repo string, number int, f
 }
 
 // requeueAfter reports whether a failed attempt may be requeued and after how
-// long. Only a run that exhausted its deadline is retried: a cancelled run has
-// no useful retry, and a cancelled parent means shutdown. Attempts are capped
-// at maxReviewAttempts.
+// long. Only a transient failure is retried: a cancelled run has no useful
+// retry, a cancelled parent means shutdown, and a permanent GitHub refusal
+// (404, 422, an authorization 403) would fail again. Attempts are capped at
+// maxReviewAttempts.
 func (a *App) requeueAfter(err error, attempt int, parentErr error) (time.Duration, bool) {
-	if !isDeadlineExceeded(err) {
+	if parentErr != nil {
 		return 0, false
 	}
-	if parentErr != nil {
+	if !isTransientFailure(err) {
 		return 0, false
 	}
 	if attempt >= maxReviewAttempts {
@@ -525,10 +521,54 @@ func (a *App) requeueAfter(err error, attempt int, parentErr error) (time.Durati
 	return a.requeueBackoff(attempt), true
 }
 
-// isDeadlineExceeded reports whether err is a run that ran out of time rather
-// than one that was cancelled.
-func isDeadlineExceeded(err error) bool {
-	return errors.Is(err, context.DeadlineExceeded)
+// isTransientFailure reports whether err is a condition that resolves on its
+// own: a GitHub 5xx, a rate-limit rejection (429, or a 403 the client
+// recognised as a secondary rate limit), or a network timeout. A cancelled run
+// is never transient.
+func isTransientFailure(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var apiErr *githubx.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Transient()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout()
+	}
+	return false
+}
+
+// failureReason turns a failure into the one-line reason an operator reads in
+// the log when a review is not retried again.
+func failureReason(err error) string {
+	switch {
+	case err == nil:
+		return "unknown failure"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "review timed out"
+	case errors.Is(err, context.Canceled):
+		return "review cancelled"
+	}
+	var apiErr *githubx.Error
+	if errors.As(err, &apiErr) {
+		switch {
+		case apiErr.RateLimited:
+			return fmt.Sprintf("github rate limited (HTTP %d)", apiErr.Status)
+		case apiErr.Status >= 500:
+			return fmt.Sprintf("github server error (HTTP %d)", apiErr.Status)
+		}
+		return fmt.Sprintf("github refused the request (HTTP %d)", apiErr.Status)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "network timeout"
+	}
+	return err.Error()
 }
 
 func (a *App) enqueueCommand(ctx context.Context, repo string, number int, command, actor string) error {

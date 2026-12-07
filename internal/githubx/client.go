@@ -73,10 +73,25 @@ var errResponseTooLarge = errors.New("github: response exceeds size limit")
 type Error struct {
 	Status  int
 	Message string
+	// RateLimited marks a 403 or 429 the client recognised as a rate-limit
+	// rejection (a 429, a 403 with no remaining quota, or a secondary rate
+	// limit). A plain 403 is an authorization refusal and stays permanent.
+	RateLimited bool
 }
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("github HTTP %d: %s", e.Status, e.Message)
+}
+
+// Transient reports whether the response is worth retrying later: a server
+// error, or a rate-limit rejection. Callers use it to requeue a review instead
+// of failing it for a condition that resolves on its own. A nil error is not
+// transient.
+func (e *Error) Transient() bool {
+	if e == nil {
+		return false
+	}
+	return e.Status >= 500 || e.Status == http.StatusTooManyRequests || e.RateLimited
 }
 
 // Client is safe for concurrent use.
@@ -536,6 +551,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body, out a
 		if wait, limited := rateLimitWait(resp, data, attempt); limited {
 			// Count and log every rate-limit response, retried or not, so the
 			// condition is observable.
+			apiErr.RateLimited = true
 			c.rateLimited.Add(1)
 			c.logger().Warn("github rate limited",
 				"method", method, "path", path, "status", resp.StatusCode,

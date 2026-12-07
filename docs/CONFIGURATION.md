@@ -190,15 +190,17 @@ not an authentication boundary once anything else can reach the port. Set
 
 | Variable | Default | Description |
 |---|---|---|
-| `RATE_LIMIT_ENABLED` | `true` | Token-bucket limiter for dashboard writes and bot commands. |
-| `RATE_LIMIT_PER_MINUTE` | `60` | Sustained requests per minute for one caller. |
+| `RATE_LIMIT_ENABLED` | `true` | Token-bucket limiter for dashboard writes, webhook deliveries, and bot commands. |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Sustained requests per minute for one caller (dashboard or webhook client address, or GitHub login for commands). |
 | `RATE_LIMIT_BURST` | `20` | Back-to-back requests one caller may make. |
 
-Dashboard writes are keyed by the connection's remote address; bot commands are
-keyed by the commenter's GitHub login. Over-budget dashboard writes answer `429`
-with `Retry-After`; over-budget commands are dropped and logged. `/metrics`,
-`/api/health`, `/healthz` and `/readyz` are never limited. Set
-`RATE_LIMIT_ENABLED=false` only when a trusted proxy already does this.
+Dashboard writes and signed webhook deliveries are keyed by the connection's
+remote address; bot commands are keyed by the commenter's GitHub login.
+Over-budget dashboard writes and webhook deliveries answer `429` with
+`Retry-After` (the refused delivery stays eligible for GitHub's retry);
+over-budget commands are dropped and logged. `/metrics`, `/api/health`,
+`/healthz` and `/readyz` are never limited. Set `RATE_LIMIT_ENABLED=false` only
+when a trusted proxy already does this.
 
 ### Storage and logging
 

@@ -348,7 +348,14 @@ func (s *Server) protect(h http.HandlerFunc) http.HandlerFunc {
 // allowWrite spends one limiter token for a state-changing dashboard request
 // and answers 429 with Retry-After when the caller is over budget.
 func (s *Server) allowWrite(w http.ResponseWriter, r *http.Request) bool {
-	ok, wait := s.limiter.allow("api:" + clientKey(r))
+	return s.allowRequest(w, "api:"+clientKey(r))
+}
+
+// allowRequest spends one limiter token for key and answers 429 with a JSON
+// error and Retry-After when the caller is over budget. It reports whether the
+// request may proceed. A nil limiter allows everything.
+func (s *Server) allowRequest(w http.ResponseWriter, key string) bool {
+	ok, wait := s.limiter.allow(key)
 	if ok {
 		return true
 	}
@@ -636,12 +643,18 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
+	// POST /api/reviews is the manual trigger: the collection is where a caller
+	// expects to create a review, and the response carries the queued id.
+	if r.Method == http.MethodPost {
+		s.handleReviewCreate(w, r)
+		return
+	}
 	if s.store == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "store unavailable"})
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
+		w.Header().Set("Allow", "GET, HEAD, POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
@@ -920,11 +933,12 @@ func (s *Server) handleReviewTrigger(w http.ResponseWriter, r *http.Request, id 
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
-	s.triggerReview(w, r, rv.Repo, rv.PR)
+	s.triggerReview(w, r, rv.Repo, rv.PR, rv.HeadSHA)
 }
 
 // handleReviewCreate enqueues a review for an explicit repository and pull
-// request, for a caller that has no stored review row yet.
+// request, for a caller that has no stored review row yet. It serves both
+// POST /api/reviews and the legacy POST /api/review alias.
 func (s *Server) handleReviewCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -932,9 +946,10 @@ func (s *Server) handleReviewCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Repo   string `json:"repo"`
-		PR     int    `json:"pr"`
-		Number int    `json:"number"`
+		Repo    string `json:"repo"`
+		PR      int    `json:"pr"`
+		Number  int    `json:"number"`
+		HeadSHA string `json:"head_sha"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -952,22 +967,46 @@ func (s *Server) handleReviewCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and pr are required"})
 		return
 	}
-	s.triggerReview(w, r, repo, number)
+	head := strings.TrimSpace(body.HeadSHA)
+	if head != "" && !validCommitSHA(head) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid head_sha"})
+		return
+	}
+	s.triggerReview(w, r, repo, number, head)
+}
+
+// validCommitSHA accepts an abbreviated or full hexadecimal commit SHA. The
+// value is only used to recognise a duplicate request, never interpolated into
+// a URL, so a short prefix is enough.
+func validCommitSHA(sha string) bool {
+	if len(sha) < 7 || len(sha) > 64 {
+		return false
+	}
+	for _, c := range sha {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // triggerReview enqueues a review and answers 202 so the dashboard can fire and
-// forget.
-func (s *Server) triggerReview(w http.ResponseWriter, r *http.Request, repo string, number int) {
+// forget. A review already queued or running for the same head is a 409: the
+// caller asked for work that is already in flight.
+func (s *Server) triggerReview(w http.ResponseWriter, r *http.Request, repo string, number int, headSHA string) {
 	if s.handlers.TriggerReview == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "review trigger unavailable"})
 		return
 	}
-	err := s.handlers.TriggerReview(r.Context(), repo, number)
+	id, err := s.handlers.TriggerReview(r.Context(), repo, number, headSHA)
 	switch {
 	case err == nil:
 	case errors.Is(err, ErrQueueFull):
 		w.Header().Set("Retry-After", "30")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "review queue is full"})
+		return
+	case errors.Is(err, ErrReviewBusy):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "review already queued for this head"})
 		return
 	default:
 		s.log.Warn("dashboard review trigger failed", "repo", repo, "pr", number, "err", err)
@@ -975,6 +1014,8 @@ func (s *Server) triggerReview(w http.ResponseWriter, r *http.Request, repo stri
 		return
 	}
 	s.metrics.Triggered.Add(1)
-	s.log.Info("review requested from dashboard", "repo", repo, "pr", number)
-	writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "repo": repo, "pr": number})
+	s.log.Info("review requested from dashboard", "repo", repo, "pr", number, "head_sha", headSHA, "review_id", id)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"queued": true, "review_id": id, "repo": repo, "pr": number, "head_sha": headSHA,
+	})
 }

@@ -94,7 +94,7 @@ func limitedServer(t *testing.T, perMinute, burst int) *Server {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return New(cfg, log, &Metrics{}, Handlers{
 		Store:         st,
-		TriggerReview: func(context.Context, string, int) error { return nil },
+		TriggerReview: func(context.Context, string, int, string) (int64, error) { return 1, nil },
 	})
 }
 
@@ -210,8 +210,12 @@ func TestCommandFloodIsRateLimited(t *testing.T) {
 		`"issue":{"number":7,"pull_request":{"url":"x"}},` +
 		`"comment":{"body":"@owlbot review","author_association":"MEMBER"},` +
 		`"sender":{"login":"dev","type":"User"}}`
+	// Each delivery comes from its own address so the webhook bucket (burst 1)
+	// never interferes: this test is about the command bucket, which is keyed by
+	// the commenter's login and therefore shared across both deliveries.
 	for i := 0; i < 2; i++ {
-		rec := signedWebhook(t, s, "issue_comment", body, "delivery-"+strconv.Itoa(i))
+		rec := signedWebhookFrom(t, s, "issue_comment", body,
+			"delivery-"+strconv.Itoa(i), "192.0.2."+strconv.Itoa(i+10)+":1234")
 		if rec.Code != http.StatusAccepted {
 			t.Fatalf("delivery %d status = %d, want 202 (a limited command is dropped, not retried)", i+1, rec.Code)
 		}
@@ -227,7 +231,17 @@ func TestCommandFloodIsRateLimited(t *testing.T) {
 // signedWebhook posts a correctly signed delivery to the server.
 func signedWebhook(t *testing.T, s *Server, event, body, delivery string) *httptest.ResponseRecorder {
 	t.Helper()
+	return signedWebhookFrom(t, s, event, body, delivery, "")
+}
+
+// signedWebhookFrom posts a signed delivery from an explicit client address, so
+// a test can keep the per-address webhook bucket out of the way.
+func signedWebhookFrom(t *testing.T, s *Server, event, body, delivery, remoteAddr string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
+	if remoteAddr != "" {
+		req.RemoteAddr = remoteAddr
+	}
 	req.Header.Set("X-GitHub-Event", event)
 	req.Header.Set("X-GitHub-Delivery", delivery)
 	req.Header.Set("X-Hub-Signature-256", sign(body))
@@ -252,5 +266,59 @@ func TestMetricsExportsRateLimitCounter(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("metrics missing %q:\n%s", want, rec.Body.String())
 		}
+	}
+}
+
+// TestWebhookIsRateLimited covers R-27's webhook half: a signed flood from one
+// client is refused with 429 and a Retry-After, the counter moves, and the
+// delivery stays eligible for GitHub's retry.
+func TestWebhookIsRateLimited(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hook.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	enabled := true
+	cfg := &config.Config{
+		Bot:       config.Bot{Handle: "owlbot", Address: "127.0.0.1:0", WebhookSecret: secret},
+		GitHub:    config.GitHub{IgnoreRepos: map[string]struct{}{}},
+		Dashboard: config.Dashboard{Enabled: true, Token: "tok"},
+		RateLimit: config.RateLimit{Enabled: &enabled, PerMinute: 1, Burst: 1},
+	}
+	var accepted int
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), &Metrics{}, Handlers{
+		Store: st,
+		OnPullRequest: func(context.Context, string, int, string, bool) error {
+			accepted++
+			return nil
+		},
+	})
+
+	body := `{"action":"opened","repository":{"full_name":"o/r"},` +
+		`"pull_request":{"number":7,"head":{"sha":"abc"}}}`
+	if rec := signedWebhook(t, s, "pull_request", body, "delivery-a"); rec.Code != http.StatusAccepted {
+		t.Fatalf("first delivery status = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
+	}
+	rec := signedWebhook(t, s, "pull_request", body, "delivery-b")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second delivery status = %d, want 429 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got == "" || got == "0" {
+		t.Fatalf("Retry-After = %q, want a positive number of seconds", got)
+	}
+	if !strings.Contains(rec.Body.String(), `"error":"rate limited"`) {
+		t.Fatalf("body = %s, want a JSON rate-limited error", rec.Body.String())
+	}
+	if accepted != 1 {
+		t.Fatalf("deliveries dispatched = %d, want 1", accepted)
+	}
+	if s.metrics.RateLimited.Load() != 1 {
+		t.Fatalf("rate-limited counter = %d, want 1", s.metrics.RateLimited.Load())
+	}
+	// A refused delivery must not look like a duplicate that was handled: GitHub
+	// will redeliver it once the bucket refills.
+	if !s.deliveries.claim("delivery-b") {
+		t.Fatal("the rate-limited delivery was left in the dedupe cache")
 	}
 }

@@ -140,6 +140,11 @@ func (c *deliveryCache) len() int {
 // accept a delivery. The webhook endpoint turns it into 503 so GitHub retries.
 var ErrQueueFull = errors.New("review queue is full")
 
+// ErrReviewBusy is returned by TriggerReview when a review for the requested
+// head SHA is already queued or running. The dashboard endpoint turns it into
+// 409 so the caller learns its request was not accepted.
+var ErrReviewBusy = errors.New("review already queued for this head")
+
 // Metrics holds counters exported at /metrics.
 type Metrics struct {
 	Webhooks    atomic.Int64
@@ -170,9 +175,12 @@ type Handlers struct {
 	OnCommand      func(ctx context.Context, repo string, number int, command string, sender CommandSender) error
 	Ready          func(ctx context.Context) error
 	AvailableRepos func(ctx context.Context) ([]string, error)
-	// TriggerReview enqueues a review requested from the dashboard. It returns
-	// ErrQueueFull when the worker queue cannot accept it.
-	TriggerReview func(ctx context.Context, repo string, number int) error
+	// TriggerReview enqueues a review requested from the dashboard and returns
+	// the id assigned to that queued review. headSHA may be empty when the caller
+	// does not know it. It returns ErrReviewBusy when a review for headSHA is
+	// already queued or running, and ErrQueueFull when the worker queue cannot
+	// accept it.
+	TriggerReview func(ctx context.Context, repo string, number int, headSHA string) (int64, error)
 	// QueueDepth reports how many reviews are queued or running. The metrics
 	// endpoint exports it as a gauge; nil reports zero.
 	QueueDepth func() int
@@ -432,6 +440,20 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		s.log.Debug("ignoring duplicate webhook delivery", "event", event, "delivery", delivery)
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "duplicate\n")
+		return
+	}
+
+	// A signed flood from one client is refused before it can spend worker slots
+	// or GitHub writes. The limiter is keyed by the connection's address, which a
+	// caller cannot spoof through a header; /healthz, /readyz and /metrics are
+	// separate routes and never reach this check.
+	if !s.allowRequest(w, "webhook:"+clientKey(r)) {
+		// The delivery was claimed above, so release it: a rate-limited delivery
+		// must stay eligible for GitHub's retry instead of looking like a
+		// duplicate that was already handled.
+		s.deliveries.forget(delivery)
+		s.log.Warn("webhook rate limited",
+			"event", event, "delivery", delivery, "retry_after", w.Header().Get("Retry-After"))
 		return
 	}
 

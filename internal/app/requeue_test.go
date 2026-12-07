@@ -7,8 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"testing"
 	"time"
+
+	"github.com/ekravo/Ekravo-review/v2/internal/githubx"
 )
 
 func TestRequeueAfter(t *testing.T) {
@@ -135,5 +139,107 @@ func TestCancelledReviewIsNotRequeued(t *testing.T) {
 
 	if getPRs, _ := f.gh.counts(); getPRs != 1 {
 		t.Fatalf("cancelled review was retried: attempts = %d, want 1", getPRs)
+	}
+}
+
+// timeoutErr is a net.Error that reports a timeout, like the one the HTTP
+// client returns when a connection hangs.
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+func TestRequeueAfterTransientFailures(t *testing.T) {
+	a := &App{requeueDelay: 10 * time.Millisecond}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"github 500", &githubx.Error{Status: 500}, true},
+		{"github 502 wrapped", fmt.Errorf("fetch pull request: %w", &githubx.Error{Status: 502}), true},
+		{"rate-limited 403", &githubx.Error{Status: 403, RateLimited: true}, true},
+		{"429", &githubx.Error{Status: 429}, true},
+		{"deadline", context.DeadlineExceeded, true},
+		{"network timeout", &url.Error{Op: "Get", URL: "https://api.github.com", Err: timeoutErr{}}, true},
+		{"plain 403", &githubx.Error{Status: 403}, false},
+		{"404", &githubx.Error{Status: 404}, false},
+		{"422", &githubx.Error{Status: 422}, false},
+		{"cancelled", context.Canceled, false},
+		{"ordinary failure", errors.New("boom"), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			delay, ok := a.requeueAfter(tc.err, 1, nil)
+			if ok != tc.want {
+				t.Fatalf("requeueAfter = %v, %v; want requeue %v", delay, ok, tc.want)
+			}
+			if ok && delay != 10*time.Millisecond {
+				t.Fatalf("first backoff = %v, want 10ms", delay)
+			}
+			if got := isTransientFailure(tc.err); got != tc.want {
+				t.Fatalf("isTransientFailure = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// The backoff still doubles for a transient failure and still stops at the
+	// attempt cap.
+	if delay, ok := a.requeueAfter(&githubx.Error{Status: 503}, 2, nil); !ok || delay != 20*time.Millisecond {
+		t.Fatalf("second requeue = %v, %v; want 20ms, true", delay, ok)
+	}
+	if _, ok := a.requeueAfter(&githubx.Error{Status: 503}, maxReviewAttempts, nil); ok {
+		t.Fatal("a transient failure was requeued past the attempt cap")
+	}
+	if _, ok := a.requeueAfter(&githubx.Error{Status: 503}, 1, context.Canceled); ok {
+		t.Fatal("a transient failure was requeued while the parent was cancelled")
+	}
+}
+
+func TestFailureReason(t *testing.T) {
+	cases := map[string]error{
+		"github rate limited (HTTP 403)":        &githubx.Error{Status: 403, RateLimited: true},
+		"github server error (HTTP 502)":        fmt.Errorf("fetch pull request: %w", &githubx.Error{Status: 502}),
+		"github refused the request (HTTP 422)": &githubx.Error{Status: 422},
+		"review timed out":                      context.DeadlineExceeded,
+		"review cancelled":                      context.Canceled,
+		"network timeout":                       &url.Error{Op: "Get", Err: timeoutErr{}},
+	}
+	for want, err := range cases {
+		if got := failureReason(err); got != want {
+			t.Errorf("failureReason(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+// TestTransientGitHubFailureRequeuesThenGivesUp drives the whole path: a GitHub
+// 502 on every PR fetch must requeue the review up to the attempt cap and then
+// stop, without posting anything.
+func TestTransientGitHubFailureRequeuesThenGivesUp(t *testing.T) {
+	f := newReviewFixture(t)
+	f.app.reviewTimeout = 30 * time.Second
+	f.app.requeueDelay = time.Millisecond
+	f.gh.setFailGetPR(http.StatusBadGateway)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.app.pool.Start(ctx)
+
+	if err := f.app.enqueuePR(testRepo, testPR, false); err != nil {
+		t.Fatalf("enqueuePR: %v", err)
+	}
+	waitFor(t, 60*time.Second, "three transient attempts", func() bool {
+		return f.app.metrics.Failures.Load() >= int64(maxReviewAttempts)
+	})
+	// Give a buggy requeue path time to overshoot the cap.
+	time.Sleep(200 * time.Millisecond)
+
+	if got := f.app.metrics.Failures.Load(); got != int64(maxReviewAttempts) {
+		t.Fatalf("failures = %d, want %d (requeue must stop at the cap)", got, maxReviewAttempts)
+	}
+	if creates, _, _, merges, _ := f.snapshot(); len(creates) != 0 || merges != 0 {
+		t.Fatalf("a transient failure posted work: creates=%d merges=%d", len(creates), merges)
 	}
 }
