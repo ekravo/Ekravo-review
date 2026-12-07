@@ -117,6 +117,10 @@ const (
 	fenceLabelPrior     = "prior"
 	fenceLabelLearnings = "learnings"
 	fenceLabelBody      = "body"
+	// fenceLabelReply labels a model's own rejected reply echoed back on a
+	// repair call. It is fenced like any other data: the reply is model output,
+	// not an instruction the repair call should follow.
+	fenceLabelReply = "reply"
 )
 
 // DataFence is a pair of unique markers that bracket untrusted content in a

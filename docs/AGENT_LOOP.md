@@ -92,3 +92,35 @@ by `GET /api/reviews` and `GET /api/reviews/{id}`.
   your current head; a newer one is coming.
 - Previous rounds' reviews are kept on the PR (only a forced re-review of the
   same head replaces its predecessor), so you can diff rounds.
+## Model output contract (schema validation)
+
+Every model reply is validated at runtime before a finding is used. The
+contract is two things kept in sync by a test:
+
+- `internal/review/schema.json` — a draft 2020-12 JSON Schema document. The root
+  object is the whole reply (`findings` only, `additionalProperties: false`) and
+  the finding object lives in `$defs.finding` so the lenient envelope parser and
+  the strict payload validator share one definition.
+- `internal/review.Payload` / `FindingPayload` — the typed view the pipeline
+  consumes.
+
+`review.ValidatePayload(raw) (Payload, []error)` enforces the contract: the root
+must be a JSON object (not `null`, an array, or an empty body), `findings` is
+required and bounded to 8 items, and every finding must carry `file`, `line`
+(integer >= 1), `severity` (critical/high/medium/low), `category`
+(bug/security/performance/quality/test/docs) and `title`. `title` <= 120,
+`detail` <= 1500, `fix` <= 1000 characters, `confidence` in 0..1, `file` <= 512.
+Unknown keys are rejected, and **every** violation is returned with a JSON path
+(`findings[0].line: must be >= 1`) rather than the first one.
+
+Invalid output is never coerced and never partially posted. On a violation the
+review makes exactly one bounded repair attempt: the model is shown its own
+reply, the violation list, and the contract, and asked for corrected JSON. If
+the repaired reply still fails, the review fails with the violation list, a
+`status: "error"` machine block, and a `schema_rejected` review event carrying
+the violations. No findings are published from a rejected payload.
+
+The single exception is `review.ParseFindings`, the lenient envelope parser
+(`{"issues":[...]}`, bare arrays, nested objects) that salvages individual
+findings and drops the rest with a reason. It exists for compatibility and is
+not the review pipeline's gate.

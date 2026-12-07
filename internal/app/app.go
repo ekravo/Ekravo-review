@@ -863,35 +863,32 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 		user := review.UserPromptWithPrior(meta, manifest, repoCtx, text.String(),
 			i, len(sections), truncatedChunk, incremental, priorOpen)
 
-		a.metrics.LLMCalls.Add(1)
-		res, err := a.lm.JSON(ctx, system, user, llm.Options{MaxTokens: maxOut})
+		sec, err := a.reviewSectionPayload(ctx, system, user, maxOut)
 		if err != nil {
+			var schemaErr *review.SchemaError
+			if errors.As(err, &schemaErr) {
+				// The model twice failed the payload contract. A coerced or
+				// partial payload is not evidence, so the review fails instead
+				// of posting findings the contract never accepted.
+				return a.failSchemaRejected(ctx, repo, number, pr.Head.SHA, i+1, schemaErr)
+			}
 			failed++
 			partial = true
 			a.log.Warn("review section failed; continuing with the rest",
 				"repo", repo, "pr", number, "section", i+1, "of", len(sections), "err", err)
 			continue
 		}
-		modelUsed = res.Model
-		promptTokens += res.Usage.PromptTokens
-		completionTokens += res.Usage.CompletionTokens
+		modelUsed = sec.model
+		promptTokens += sec.promptTokens
+		completionTokens += sec.completionTokens
 
-		parsedFindings, parseDrops, err := review.ParseFindings(res.Raw)
-		if err != nil {
-			failed++
-			partial = true
-			a.log.Warn("review section returned unparsable findings; continuing",
-				"repo", repo, "pr", number, "section", i+1, "of", len(sections), "err", err)
-			continue
-		}
-		kept, drops := review.Validate(parsedFindings, parsed, rc.MaxFindings)
+		kept, drops := review.Validate(sec.findings, parsed, rc.MaxFindings)
 		findings = append(findings, kept...)
-		dropped = append(dropped, parseDrops...)
 		dropped = append(dropped, drops...)
 
 		a.log.Info("section reviewed",
 			"repo", repo, "pr", number, "section", i+1, "of", len(sections),
-			"model", res.Model, "findings", len(kept), "dropped", len(parseDrops)+len(drops))
+			"model", sec.model, "findings", len(kept), "dropped", len(drops))
 	}
 
 	if failed == len(sections) {

@@ -24,6 +24,11 @@ const (
 	EventReviewFindingResolved = "finding_resolved"
 	EventReviewFindingWaived   = "finding_waived"
 	EventReviewFindingReopened = "finding_reopened"
+	// EventReviewSchemaRejected records that the model's reply failed runtime
+	// schema validation and the review produced no findings. The payload carries
+	// the violation list, so the audit trail explains an empty review without
+	// anyone reading the bot's logs.
+	EventReviewSchemaRejected = "schema_rejected"
 )
 
 // ReviewEvent is one row of a review's audit trail.
@@ -290,13 +295,32 @@ func (s *Store) resolveOne(ctx context.Context, st FindingState, reviewID int64,
 	return st, nil
 }
 
+// execContexter is the subset of *sql.DB and *sql.Tx an audit insert needs, so
+// one INSERT serves both a transaction and a standalone write.
+type execContexter interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// RecordReviewEvent appends one review-scoped audit row outside any lifecycle
+// transaction. Callers use it for events that are not tied to a finding state
+// change, such as a schema rejection that produced no findings at all.
+func (s *Store) RecordReviewEvent(ctx context.Context, reviewID int64, eventType string, payload map[string]any) error {
+	if reviewID <= 0 {
+		return fmt.Errorf("record review event %s: review id is required", eventType)
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	return insertReviewEvent(ctx, s.db, reviewID, eventType, payload, time.Now().UTC())
+}
+
 // insertReviewEvent appends one review-scoped audit row.
-func insertReviewEvent(ctx context.Context, tx *sql.Tx, reviewID int64, eventType string, payload map[string]any, now time.Time) error {
+func insertReviewEvent(ctx context.Context, exec execContexter, reviewID int64, eventType string, payload map[string]any, now time.Time) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal review event %s: %w", eventType, err)
 	}
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := exec.ExecContext(ctx, `
 INSERT INTO review_events (review_id, type, payload, created_at) VALUES (?, ?, ?, ?)`,
 		reviewID, eventType, string(raw), now.Format(time.RFC3339)); err != nil {
 		return fmt.Errorf("record review event %s: %w", eventType, err)

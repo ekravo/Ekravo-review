@@ -40,11 +40,17 @@ func severityRank(s Severity) int {
 	}
 }
 
+// Categories is the closed set of finding categories. It is the single source
+// for ValidCategory, the model contract, and the schema sync test, so a new
+// category cannot be added to one place and forgotten in another.
+var Categories = []string{"bug", "security", "performance", "quality", "test", "docs"}
+
 // ValidCategory reports whether c is one of the supported categories.
 func ValidCategory(c string) bool {
-	switch c {
-	case "bug", "security", "performance", "quality", "test", "docs":
-		return true
+	for _, category := range Categories {
+		if c == category {
+			return true
+		}
 	}
 	return false
 }
@@ -147,6 +153,11 @@ var findingFieldAliases = []struct {
 // Common aliases are mapped to canonical field names, then every item is
 // validated against the embedded JSON schema. An item that fails validation is
 // dropped with a reason instead of being coerced into a plausible finding.
+//
+// It is the lenient envelope parser: it salvages the findings it can from a
+// sloppy reply. The strict path for the review pipeline is ValidatePayload,
+// which rejects the whole reply and reports every violation instead of
+// silently keeping a subset.
 func ParseFindings(raw []byte) ([]Finding, []Dropped, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
@@ -225,6 +236,17 @@ func normalizeFindingAliases(m map[string]any) {
 				m[field.canonical] = v
 				break
 			}
+		}
+	}
+	// Drop the alias keys once they have been copied. The schema rejects unknown
+	// fields, so leaving an alias behind would make a salvaged finding look
+	// invalid and silently discard the value that was just recovered.
+	for _, field := range findingFieldAliases {
+		for _, alias := range field.aliases {
+			if alias == field.canonical {
+				continue
+			}
+			delete(m, alias)
 		}
 	}
 	for _, key := range []string{"severity", "category"} {

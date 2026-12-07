@@ -229,15 +229,29 @@ func IncompleteBlock(pr int, repo, reason string) string {
 // FailureBlock renders the machine contract for a failed review, so an agent
 // can distinguish "review errored, retry" from a verdict without prose.
 func FailureBlock(pr int, repo, reason string) string {
+	data := FailureJSON(pr, repo, reason)
+	if data == nil {
+		return machineMarker + "\n{\"schema\":1,\"status\":\"error\"}\n-->\n"
+	}
+	return fmt.Sprintf("%s\n%s\n-->\n", machineMarker, data)
+}
+
+// FailureJSON marshals the machine contract for a failed review. It is the
+// stored form of the same object FailureBlock renders, so the dashboard and the
+// pull request body cannot disagree about why a review produced nothing.
+func FailureJSON(pr int, repo, reason string) []byte {
 	reason = neutralizeTerminator(reason)
-	data, _ := json.Marshal(struct {
+	data, err := json.Marshal(struct {
 		Schema int           `json:"schema"`
 		PR     int           `json:"pr"`
 		Repo   string        `json:"repo,omitempty"`
 		Status MachineStatus `json:"status"`
 		Error  string        `json:"error"`
 	}{MachineBlockVersion, pr, repo, StatusError, reason})
-	return fmt.Sprintf("%s\n%s\n-->\n", machineMarker, data)
+	if err != nil {
+		return nil
+	}
+	return data
 }
 
 // neutralizeTerminator keeps a model-written "-->" from closing the hidden

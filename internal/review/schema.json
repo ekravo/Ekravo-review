@@ -1,42 +1,69 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/ekravo/Ekravo-review/review-finding.schema.json",
-  "title": "Review finding",
-  "description": "One line-anchored finding returned by the review model. The validator in schema.go supports the subset of JSON Schema used here: type, required, properties, enum, minimum, maximum, minLength, and additionalProperties.",
+  "$id": "https://github.com/ekravo/Ekravo-review/review-payload.schema.json",
+  "title": "Review payload",
+  "description": "The exact JSON object the review model must return for one diff section. Validated at runtime by ValidatePayload in payload.go before any finding is used. The validator supports the subset of JSON Schema used here: type, required, properties, additionalProperties, enum, minimum, maximum, minLength, maxLength, maxItems, items, and local $ref to $defs. A field missing from this document is rejected, so the model cannot smuggle extra keys into a finding.",
   "type": "object",
-  "additionalProperties": true,
-  "required": ["file", "line", "severity", "category", "title"],
+  "additionalProperties": false,
+  "required": ["findings"],
   "properties": {
-    "file": {
-      "type": "string",
-      "minLength": 1
-    },
-    "line": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "severity": {
-      "type": "string",
-      "enum": ["critical", "high", "medium", "low"]
-    },
-    "category": {
-      "type": "string",
-      "enum": ["bug", "security", "performance", "quality", "test", "docs"]
-    },
-    "confidence": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 1
-    },
-    "title": {
-      "type": "string",
-      "minLength": 1
-    },
-    "detail": {
-      "type": "string"
-    },
-    "fix": {
-      "type": "string"
+    "findings": {
+      "type": "array",
+      "description": "Defects proven by the shown diff. An empty array means the section is clean.",
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "description": "One line-anchored finding. file, line, severity, category and title are mandatory; a finding without them is not actionable.",
+      "additionalProperties": false,
+      "required": ["file", "line", "severity", "category", "title"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Exact path from the diff's ### header.",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "line": {
+          "type": "integer",
+          "description": "New-file line number of an added line.",
+          "minimum": 1
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["critical", "high", "medium", "low"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["bug", "security", "performance", "quality", "test", "docs"]
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "title": {
+          "type": "string",
+          "description": "One line naming the defect.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "detail": {
+          "type": "string",
+          "description": "Why it is wrong and what triggers it.",
+          "maxLength": 1500
+        },
+        "fix": {
+          "type": "string",
+          "description": "The concrete change to apply.",
+          "maxLength": 1000
+        }
+      }
     }
   }
 }
