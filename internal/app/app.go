@@ -996,6 +996,7 @@ func (a *App) ReviewPR(ctx context.Context, repo string, number int, force bool)
 	// the auto-merge gate reads this round's conclusion rather than a stale one.
 	a.publishCheckRun(ctx, repo, checkRunInput{
 		HeadSHA: pr.Head.SHA, BlockOn: rc.BlockOn, Findings: findings,
+		Truncated: truncated, Partial: partial,
 	})
 
 	if a.maybeAutoMerge(ctx, repo, pr, verdict, partial) {

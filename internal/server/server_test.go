@@ -127,6 +127,36 @@ func TestIssueCommentCommandDispatched(t *testing.T) {
 	}
 }
 
+// TestIssueCommentWaiveCommandForwarded proves `@bot waive <id> [reason]`
+// reaches the dispatcher with its arguments: without them the handler can only
+// answer with the usage message, so the command would be dead on GitHub.
+func TestIssueCommentWaiveCommandForwarded(t *testing.T) {
+	var got string
+	var gotSender CommandSender
+	s := testServer(t, Handlers{
+		OnCommand: func(_ context.Context, _ string, _ int, command string, sender CommandSender) error {
+			got, gotSender = command, sender
+			return nil
+		},
+	})
+
+	body := `{"action":"created","repository":{"full_name":"o/r"},` +
+		`"issue":{"number":9,"pull_request":{}},` +
+		`"comment":{"body":"@owlbot waive fp-x why","author_association":"MEMBER"},` +
+		`"sender":{"login":"alice","type":"User"}}`
+	rec := do(s.Handler(), body, "issue_comment", sign(body))
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", rec.Code)
+	}
+	if got != "waive fp-x why" {
+		t.Fatalf("command = %q, want %q", got, "waive fp-x why")
+	}
+	if gotSender.Login != "alice" {
+		t.Fatalf("login = %q, want alice", gotSender.Login)
+	}
+}
+
 func TestPlainIssueCommentIgnored(t *testing.T) {
 	s := testServer(t, Handlers{OnCommand: func(context.Context, string, int, string, CommandSender) error {
 		t.Error("callback must not run for a non-PR issue")

@@ -767,10 +767,11 @@ var failingCheckConclusions = map[string]struct{}{
 // GetCommitCI returns the combined CI verdict for sha. Both GitHub APIs are
 // consulted because a repository may report only commit statuses (classic CI),
 // only check runs (Actions and most third-party apps), or both. A 404 from
-// either endpoint means GitHub does not know the commit; it is treated as "no
-// CI reported" rather than an error so a repository without checks can still
-// auto-merge. Any other failure is returned so the caller fails closed instead
-// of merging on a verdict it could not read.
+// either endpoint means GitHub does not know the commit; it contributes no
+// evidence and the result is CIStateNone, which is NOT a pass: callers must not
+// treat it as green, and a repository without checks does not auto-merge. Any
+// other failure is returned so the caller fails closed instead of merging on a
+// verdict it could not read.
 func (c *Client) GetCommitCI(ctx context.Context, repo, sha string) (CIStatus, error) {
 	if repo == "" || sha == "" {
 		return CIStatus{}, fmt.Errorf("github: GetCommitCI: repo and sha are required")

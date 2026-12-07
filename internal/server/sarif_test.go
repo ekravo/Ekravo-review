@@ -197,3 +197,55 @@ func TestReviewSARIFEndpointFallsBackToStoredBlob(t *testing.T) {
 		t.Fatalf("uri = %q", got)
 	}
 }
+
+// TestReviewSARIFEndpointOmitsFindingsResolvedByALaterRound pins the blob
+// fallback boundary: it applies only when a review has no lifecycle rows at all.
+// A review whose findings a later round resolved must export nothing by default,
+// or every upload reopens a closed code-scanning alert.
+func TestReviewSARIFEndpointOmitsFindingsResolvedByALaterRound(t *testing.T) {
+	s, st := dashboardServer(t, testToken)
+	ctx := context.Background()
+
+	first := &store.Review{
+		Repo: "o/r", PR: 31, Title: "Round 1", HeadSHA: "aaa", Verdict: "changes",
+		FindingsJSON: `[{"file":"app/gone.go","line":8,"severity":"high","category":"bug","confidence":0.9,"title":"Nil dereference"}]`,
+	}
+	if err := st.SaveReview(ctx, first); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+	if _, err := st.SaveReviewFindings(ctx, first.ID, "o/r", 31, "aaa", []store.FindingUpdate{
+		{Fingerprint: "fp-gone", File: "app/gone.go", Line: 8, Severity: "high",
+			Category: "bug", Title: "Nil dereference"},
+	}); err != nil {
+		t.Fatalf("SaveReviewFindings: %v", err)
+	}
+
+	second := &store.Review{Repo: "o/r", PR: 31, Title: "Round 2", HeadSHA: "bbb", Verdict: "approve"}
+	if err := st.SaveReview(ctx, second); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+	if _, err := st.SaveReviewFindings(ctx, second.ID, "o/r", 31, "bbb", nil); err != nil {
+		t.Fatalf("SaveReviewFindings round 2: %v", err)
+	}
+
+	url := "/api/reviews/" + strconv.FormatInt(first.ID, 10) + "/sarif"
+	rec := apiRequest(t, s, http.MethodGet, url, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sarif status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rep := decodeSARIF(t, rec.Body.Bytes())
+	if len(rep.Runs[0].Results) != 0 {
+		t.Fatalf("results = %+v, want none: the finding was resolved by a later round",
+			rep.Runs[0].Results)
+	}
+
+	// The lifecycle row is still there, so an explicit status=all export shows
+	// it; only the default (open) view is empty.
+	rec = apiRequest(t, s, http.MethodGet, url+"?status=all", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=all returned %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := len(decodeSARIF(t, rec.Body.Bytes()).Runs[0].Results); got != 1 {
+		t.Fatalf("status=all results = %d, want the resolved finding", got)
+	}
+}

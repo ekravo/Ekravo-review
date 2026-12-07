@@ -256,7 +256,7 @@ func New(cfg *config.Config, log *slog.Logger, metrics *Metrics, handlers Handle
 		deliveries:   newDeliveryCache(deliveryTTL, maxDeliveries),
 		logins:       newFailureLimiter(loginFailureLimit, loginFailureWindow),
 		command: regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(cfg.Bot.Handle) +
-			`\s+(review|explain|summarize|recheck|learn|forget|learnings)\b([^\n]*)`),
+			`\s+(review|explain|summarize|recheck|learn|forget|learnings|waive)\b([^\n]*)`),
 	}
 	if cfg.RateLimit.LimitsEnabled() {
 		s.limiter = newTokenBucket(cfg.RateLimit.PerMinuteOrDefault(), cfg.RateLimit.BurstOrDefault())
@@ -580,7 +580,7 @@ func (s *Server) dispatch(event string, body []byte) error {
 		}
 		if s.handlers.OnCommand != nil {
 			cmd := strings.ToLower(m[1])
-			if args := strings.TrimSpace(m[2]); args != "" && (cmd == "learn" || cmd == "forget") {
+			if args := strings.TrimSpace(m[2]); args != "" && commandTakesArgs(cmd) {
 				cmd += " " + args
 			}
 			return s.handlers.OnCommand(context.Background(), repo, p.Issue.Number, cmd, CommandSender{
@@ -596,4 +596,16 @@ func (s *Server) dispatch(event string, body []byte) error {
 		s.log.Debug("ignoring event", "event", event)
 	}
 	return nil
+}
+
+// commandTakesArgs reports whether a command accepts trailing arguments. Only
+// these forward the rest of the comment, so `@bot review please` stays a plain
+// review instead of becoming an unknown command.
+func commandTakesArgs(cmd string) bool {
+	switch cmd {
+	case "learn", "forget", "waive":
+		return true
+	default:
+		return false
+	}
 }

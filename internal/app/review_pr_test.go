@@ -64,6 +64,8 @@ type githubStub struct {
 	ciState       string
 	checkRuns     []map[string]string
 	ciStatusCalls int
+	// checks records the check-run payloads ReviewPR publishes for the head SHA.
+	checks []githubx.CheckRunRequest
 	// blockGetPR makes GET /pulls/7 hang until the request context ends, so a
 	// test can drive a review into its deadline.
 	blockGetPR bool
@@ -162,6 +164,15 @@ func (g *githubStub) handler() http.Handler {
 		case r.Method == http.MethodGet && path == "/repos/o/r/contents/.ekravo.yml":
 			// No per-repo config: ReviewPR must fall back to the defaults.
 			notFound()
+		case r.Method == http.MethodPost && path == "/repos/o/r/check-runs":
+			var req githubx.CheckRunRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"bad request"}`))
+				return
+			}
+			g.checks = append(g.checks, req)
+			writeJSON(map[string]int{"id": 8})
 		case r.Method == http.MethodPost && path == "/repos/o/r/pulls/7/reviews":
 			var req githubx.ReviewRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -360,6 +371,13 @@ func (f *reviewFixture) individualComments() []githubx.ReviewComment {
 	f.gh.mu.Lock()
 	defer f.gh.mu.Unlock()
 	return append([]githubx.ReviewComment(nil), f.gh.reviewComments...)
+}
+
+// publishedChecks returns the check-run payloads the review published.
+func (f *reviewFixture) publishedChecks() []githubx.CheckRunRequest {
+	f.gh.mu.Lock()
+	defer f.gh.mu.Unlock()
+	return append([]githubx.CheckRunRequest(nil), f.gh.checks...)
 }
 
 func (f *reviewFixture) latestReview(t *testing.T) *store.Review {
@@ -893,6 +911,19 @@ func TestReviewPRMarksIncompleteCoverage(t *testing.T) {
 			}
 			if merges != 0 {
 				t.Fatalf("auto-merge ran on an incomplete review (%d merges)", merges)
+			}
+
+			// The check run is the merge gate: an incomplete review must not go
+			// green, or a required pass check would let the partial review merge.
+			checks := f.publishedChecks()
+			if len(checks) != 1 {
+				t.Fatalf("published %d check runs, want 1", len(checks))
+			}
+			if checks[0].Conclusion != githubx.CheckConclusionNeutral {
+				t.Fatalf("check conclusion = %q, want neutral", checks[0].Conclusion)
+			}
+			if checks[0].Output == nil || checks[0].Output.Title != "Incomplete review" {
+				t.Fatalf("check output = %+v, want an incomplete-review title", checks[0].Output)
 			}
 		})
 	}

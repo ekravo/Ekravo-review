@@ -41,6 +41,13 @@ type checkRunInput struct {
 	// Skipped marks a review that covered nothing (an empty diff or only
 	// ignored files). It is neither a pass nor a failure, so it is neutral.
 	Skipped bool
+	// Truncated marks a review that did not see the whole diff (the file cap,
+	// unparsable patches, or truncated lines).
+	Truncated bool
+	// Partial marks a review whose result is incomplete for any reason,
+	// including a failed section. A partial review is not evidence the pull
+	// request is clean.
+	Partial bool
 }
 
 // buildCheckRun renders the check-run payload for a finished review. It is a
@@ -73,8 +80,16 @@ func buildCheckRun(in checkRunInput) githubx.CheckRunRequest {
 		conclusion = githubx.CheckConclusionNeutral
 		title = "Review skipped"
 	case len(blocking) > 0:
+		// A blocking finding is a real failure even when the review was also
+		// incomplete, so it wins over the neutral below.
 		conclusion = githubx.CheckConclusionFailure
 		title = fmt.Sprintf("%d blocking finding(s)", len(blocking))
+	case in.Truncated || in.Partial:
+		// Part of the diff was never reviewed, so a green check would let a
+		// branch protection rule merge on a verdict the review never reached.
+		// Neutral does not satisfy a required pass check.
+		conclusion = githubx.CheckConclusionNeutral
+		title = "Incomplete review"
 	}
 
 	annotations := make([]githubx.CheckRunAnnotation, 0, min(len(blocking), maxCheckAnnotations))
@@ -112,6 +127,10 @@ func buildCheckRun(in checkRunInput) githubx.CheckRunRequest {
 		if len(blocking) > len(annotations) {
 			fmt.Fprintf(&b, "Annotations show %d of %d blocking findings.\n",
 				len(annotations), len(blocking))
+		}
+		if in.Truncated || in.Partial {
+			b.WriteString("Part of the diff was not reviewed, so this check is neutral: " +
+				"it is not evidence the pull request is clean.\n")
 		}
 	}
 

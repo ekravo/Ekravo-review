@@ -258,3 +258,42 @@ func TestPublishCheckRunSkipsWithoutSHAAndClient(t *testing.T) {
 	(&App{log: discardLogger()}).publishCheckRun(context.Background(), "o/r", checkRunInput{HeadSHA: "sha1"})
 	(&App{}).publishCheckRun(context.Background(), "o/r", checkRunInput{HeadSHA: "sha1"})
 }
+
+// TestBuildCheckRunNeutralWhenIncomplete pins the merge gate: a review that saw
+// only part of the diff must not report success, because a neutral conclusion
+// cannot satisfy a required pass check.
+func TestBuildCheckRunNeutralWhenIncomplete(t *testing.T) {
+	cases := map[string]checkRunInput{
+		"truncated diff": {HeadSHA: "abc", Truncated: true},
+		"partial review": {HeadSHA: "abc", Partial: true},
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := buildCheckRun(in)
+			if req.Conclusion != githubx.CheckConclusionNeutral {
+				t.Fatalf("conclusion = %q, want neutral", req.Conclusion)
+			}
+			if req.Output.Title != "Incomplete review" {
+				t.Fatalf("title = %q", req.Output.Title)
+			}
+			if !strings.Contains(req.Output.Summary, "not reviewed") {
+				t.Fatalf("summary = %q", req.Output.Summary)
+			}
+		})
+	}
+}
+
+// TestBuildCheckRunFailsWhenIncompleteButBlocking keeps a real blocking finding
+// red even when the review was also incomplete: failure is the stricter gate.
+func TestBuildCheckRunFailsWhenIncompleteButBlocking(t *testing.T) {
+	req := buildCheckRun(checkRunInput{
+		HeadSHA: "abc", BlockOn: "high", Truncated: true,
+		Findings: []review.Finding{blockingFinding(0)},
+	})
+	if req.Conclusion != githubx.CheckConclusionFailure {
+		t.Fatalf("conclusion = %q, want failure", req.Conclusion)
+	}
+	if !strings.Contains(req.Output.Summary, "not reviewed") {
+		t.Fatalf("summary = %q", req.Output.Summary)
+	}
+}

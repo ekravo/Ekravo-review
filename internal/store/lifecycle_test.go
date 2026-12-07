@@ -427,3 +427,42 @@ VALUES ('fp-old', 'o/r', 7, 'app/main.go', 12, 'high', 'bug', 'Old defect', 'ope
 		t.Fatalf("path backfill = %q, want app/main.go", states[0].Path)
 	}
 }
+
+// TestSaveReviewFindingsResolvesAcrossAnEmptyRound covers a review row that
+// records no findings. A schema-rejected review saves a Verdict: "error" row and
+// an empty diff a Verdict: "skipped" row, so the round after such a row must
+// still resolve what the round before it last saw instead of orphaning it open.
+func TestSaveReviewFindingsResolvesAcrossAnEmptyRound(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	first := saveReviewForLifecycle(t, s, "o/r", 7, "sha1")
+	if _, err := s.SaveReviewFindings(ctx, first.ID, "o/r", 7, "sha1", []FindingUpdate{
+		findingUpdate("fp-a", "app/main.go", 12, "high", "Nil dereference"),
+	}); err != nil {
+		t.Fatalf("SaveReviewFindings(first): %v", err)
+	}
+
+	// The middle round exists but records nothing: it is neither the round that
+	// saw the finding nor the one that reports it gone.
+	saveReviewForLifecycle(t, s, "o/r", 7, "sha2")
+
+	third := saveReviewForLifecycle(t, s, "o/r", 7, "sha3")
+	res, err := s.SaveReviewFindings(ctx, third.ID, "o/r", 7, "sha3", nil)
+	if err != nil {
+		t.Fatalf("SaveReviewFindings(third): %v", err)
+	}
+	if len(res.Resolved) != 1 || res.Resolved[0].Fingerprint != "fp-a" {
+		t.Fatalf("resolved = %+v, want fp-a", res.Resolved)
+	}
+
+	states, err := s.FindingStates(ctx, "o/r", 7)
+	if err != nil {
+		t.Fatalf("FindingStates: %v", err)
+	}
+	if len(states) != 1 || states[0].Status != FindingResolved {
+		t.Fatalf("states = %+v, want one resolved row", states)
+	}
+	if states[0].ResolvedReviewID != third.ID {
+		t.Fatalf("resolved_review_id = %d, want %d", states[0].ResolvedReviewID, third.ID)
+	}
+}

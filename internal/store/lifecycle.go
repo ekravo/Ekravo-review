@@ -68,9 +68,8 @@ const findingReviewClause = `(first_seen_review_id = ? OR last_seen_review_id = 
 // again.
 //
 // A fingerprint absent from this round is resolved only when reviewID is the
-// newest review for the pull request and the finding was last seen by the
-// immediately preceding review. That keeps a retry of an old, superseded review
-// from rewriting the lifecycle of a newer one.
+// newest review for the pull request. That keeps a retry of an old, superseded
+// review from rewriting the lifecycle of a newer one.
 func (s *Store) SaveReviewFindings(ctx context.Context, reviewID int64, repo string, pr int, headSHA string, updates []FindingUpdate) (*RoundResult, error) {
 	if reviewID <= 0 {
 		return nil, errors.New("save review findings: review id must be positive")
@@ -205,8 +204,15 @@ func (s *Store) recordOneFinding(ctx context.Context, reviewID int64, repo strin
 }
 
 // resolveDisappeared resolves open findings the current round no longer
-// reports. It only acts when reviewID is the newest review for the pull
-// request, and only on findings the immediately preceding review last saw.
+// reports. It only acts when reviewID is the newest review for the pull request;
+// a superseded round must not rewrite a newer round's lifecycle. Any open
+// finding last seen before reviewID and absent from this round is resolved.
+//
+// The comparison is `LastSeenReviewID < reviewID` rather than equality with the
+// immediately preceding review id on purpose: a review row can exist without
+// recording findings (a schema rejection saves an "error" row, an empty diff a
+// "skipped" one). Requiring equality would leave every finding last seen before
+// such a row open forever.
 func (s *Store) resolveDisappeared(ctx context.Context, reviewID int64, repo string, pr int, headSHA string, seen map[string]bool, now time.Time) ([]FindingState, error) {
 	latest, err := s.reviewID(ctx, `SELECT COALESCE(MAX(id), 0) FROM reviews WHERE repo = ? AND pr = ?`, repo, pr)
 	if err != nil {
@@ -216,16 +222,6 @@ func (s *Store) resolveDisappeared(ctx context.Context, reviewID int64, repo str
 		// A superseded review must not rewrite a newer round's lifecycle.
 		return nil, nil
 	}
-	prior, err := s.reviewID(ctx,
-		`SELECT COALESCE(MAX(id), 0) FROM reviews WHERE repo = ? AND pr = ? AND id < ?`,
-		repo, pr, reviewID)
-	if err != nil {
-		return nil, err
-	}
-	if prior == 0 {
-		// No earlier review for this pull request: nothing has disappeared.
-		return nil, nil
-	}
 
 	open, err := s.openFindings(ctx, repo, pr)
 	if err != nil {
@@ -233,7 +229,8 @@ func (s *Store) resolveDisappeared(ctx context.Context, reviewID int64, repo str
 	}
 	var resolved []FindingState
 	for _, st := range open {
-		if seen[st.Fingerprint] || st.LastSeenReviewID != prior {
+		if seen[st.Fingerprint] || st.LastSeenReviewID >= reviewID {
+			// Seen by this round, or stamped by this round or a newer one.
 			continue
 		}
 		done, err := s.resolveOne(ctx, st, reviewID, headSHA, now)

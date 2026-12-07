@@ -93,12 +93,13 @@ func (s *Server) handleReviewSARIF(w http.ResponseWriter, r *http.Request, revie
 // lifecycle rows are authoritative; a review written before the lifecycle
 // tables existed falls back to the findings blob stored on the review row, so an
 // older review still exports something useful.
+//
+// The fallback triggers only when the review has no lifecycle rows at all. An
+// empty result set from a status filter is a real answer, not a missing
+// history: a review whose findings a later round resolved or waived must export
+// nothing, or every upload would reopen a closed code-scanning alert.
 func (s *Server) sarifFindings(ctx context.Context, rv *store.Review, status string) ([]review.Finding, error) {
-	query := status
-	if status == "all" {
-		query = ""
-	}
-	rows, err := s.store.FindingsByReview(ctx, rv.ID, query)
+	rows, err := s.store.FindingsByReview(ctx, rv.ID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +108,9 @@ func (s *Server) sarifFindings(ctx context.Context, rv *store.Review, status str
 	}
 	out := make([]review.Finding, 0, len(rows))
 	for _, st := range rows {
+		if status != "all" && string(st.Status) != status {
+			continue
+		}
 		out = append(out, findingFromState(st))
 	}
 	return out, nil
