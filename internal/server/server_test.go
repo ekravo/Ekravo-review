@@ -127,6 +127,36 @@ func TestIssueCommentCommandDispatched(t *testing.T) {
 	}
 }
 
+// TestIssueCommentWaiveCommandForwarded proves `@bot waive <id> [reason]`
+// reaches the dispatcher with its arguments: without them the handler can only
+// answer with the usage message, so the command would be dead on GitHub.
+func TestIssueCommentWaiveCommandForwarded(t *testing.T) {
+	var got string
+	var gotSender CommandSender
+	s := testServer(t, Handlers{
+		OnCommand: func(_ context.Context, _ string, _ int, command string, sender CommandSender) error {
+			got, gotSender = command, sender
+			return nil
+		},
+	})
+
+	body := `{"action":"created","repository":{"full_name":"o/r"},` +
+		`"issue":{"number":9,"pull_request":{}},` +
+		`"comment":{"body":"@owlbot waive fp-x why","author_association":"MEMBER"},` +
+		`"sender":{"login":"alice","type":"User"}}`
+	rec := do(s.Handler(), body, "issue_comment", sign(body))
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", rec.Code)
+	}
+	if got != "waive fp-x why" {
+		t.Fatalf("command = %q, want %q", got, "waive fp-x why")
+	}
+	if gotSender.Login != "alice" {
+		t.Fatalf("login = %q, want alice", gotSender.Login)
+	}
+}
+
 func TestPlainIssueCommentIgnored(t *testing.T) {
 	s := testServer(t, Handlers{OnCommand: func(context.Context, string, int, string, CommandSender) error {
 		t.Error("callback must not run for a non-PR issue")
@@ -244,10 +274,11 @@ func TestIssueCommentSenderIsMarkedBot(t *testing.T) {
 	}
 }
 
-// A dashboard that is switched off because it has no token on a public bind
-// must not leak metrics either: /metrics exposes review, failure, and webhook
-// counters, so it is part of the same admin surface.
-func TestMetricsDisabledWithoutTokenOnPublicBind(t *testing.T) {
+// Metrics must be reachable whenever the process is up. A dashboard that is
+// switched off because it has no token on a public bind is an admin-surface
+// decision and must not blind monitoring: /metrics answers, unauthenticated,
+// because no metrics token is configured.
+func TestMetricsReachableWithoutTokenOnPublicBind(t *testing.T) {
 	cfg := &config.Config{
 		Bot:       config.Bot{Handle: "owlbot", WebhookSecret: secret, Address: "0.0.0.0:8090"},
 		GitHub:    config.GitHub{IgnoreRepos: map[string]struct{}{}},
@@ -257,10 +288,12 @@ func TestMetricsDisabledWithoutTokenOnPublicBind(t *testing.T) {
 	if s.dashboardOn {
 		t.Fatal("dashboard must be disabled when it has no token on a public bind")
 	}
-	for _, bearer := range []string{"", "guessed-token"} {
-		if code := get(s.Handler(), "/metrics", bearer).Code; code != http.StatusNotFound {
-			t.Errorf("GET /metrics (bearer %q) = %d, want 404 when the dashboard is off", bearer, code)
-		}
+	if code := get(s.Handler(), "/metrics", "").Code; code != http.StatusOK {
+		t.Errorf("GET /metrics = %d, want 200 when no metrics token is configured", code)
+	}
+	// The dashboard itself stays off.
+	if code := get(s.Handler(), "/api/overview", "").Code; code != http.StatusNotFound {
+		t.Errorf("GET /api/overview = %d, want 404 (dashboard must be off)", code)
 	}
 	// The webhook and health endpoints must keep working.
 	if code := get(s.Handler(), "/healthz", "").Code; code != http.StatusOK {
@@ -268,16 +301,45 @@ func TestMetricsDisabledWithoutTokenOnPublicBind(t *testing.T) {
 	}
 }
 
-// An explicitly disabled dashboard disables metrics even when a token is set.
-func TestMetricsDisabledWhenDashboardDisabled(t *testing.T) {
+// Disabling the dashboard must not 404 metrics: the regression this pins.
+func TestMetricsReachableWhenDashboardDisabled(t *testing.T) {
 	cfg := &config.Config{
 		Bot:       config.Bot{Handle: "owlbot", WebhookSecret: secret, Address: "127.0.0.1:8090"},
 		GitHub:    config.GitHub{IgnoreRepos: map[string]struct{}{}},
 		Dashboard: config.Dashboard{Enabled: false, Token: "super-secret-token"},
 	}
 	s := newServer(t, cfg, Handlers{})
-	if code := get(s.Handler(), "/metrics", "super-secret-token").Code; code != http.StatusNotFound {
-		t.Fatalf("metrics = %d, want 404 when DASHBOARD_ENABLED=false", code)
+	if code := get(s.Handler(), "/metrics", "super-secret-token").Code; code != http.StatusOK {
+		t.Fatalf("metrics = %d, want 200 when DASHBOARD_ENABLED=false", code)
+	}
+	// The dashboard token still gates metrics, so an anonymous scrape is 401.
+	if code := get(s.Handler(), "/metrics", "").Code; code != http.StatusUnauthorized {
+		t.Fatalf("anonymous metrics = %d, want 401 (dashboard token fallback)", code)
+	}
+}
+
+// METRICS_TOKEN is a dedicated credential: it protects /metrics even when the
+// dashboard is off, and the dashboard token does not unlock it.
+func TestMetricsTokenGatesMetricsIndependently(t *testing.T) {
+	cfg := &config.Config{
+		Bot:    config.Bot{Handle: "owlbot", WebhookSecret: secret, Address: "0.0.0.0:8090"},
+		GitHub: config.GitHub{IgnoreRepos: map[string]struct{}{}},
+		Dashboard: config.Dashboard{
+			Enabled:      false,
+			Token:        "dashboard-token",
+			MetricsToken: "scrape-token",
+		},
+	}
+	s := newServer(t, cfg, Handlers{})
+	h := s.Handler()
+	if code := get(h, "/metrics", "").Code; code != http.StatusUnauthorized {
+		t.Errorf("anonymous metrics = %d, want 401", code)
+	}
+	if code := get(h, "/metrics", "dashboard-token").Code; code != http.StatusUnauthorized {
+		t.Errorf("dashboard token on metrics = %d, want 401 (METRICS_TOKEN is dedicated)", code)
+	}
+	if code := get(h, "/metrics", "scrape-token").Code; code != http.StatusOK {
+		t.Errorf("metrics token on metrics = %d, want 200", code)
 	}
 }
 

@@ -78,22 +78,27 @@ func blockquote(s string) string {
 
 // SummaryInput is everything the review body needs to describe one run.
 type SummaryInput struct {
-	Meta        Meta
-	Findings    []Finding
-	Verdict     Verdict
-	Dropped     int
-	Model       string
-	Handle      string
-	Truncated   bool
-	Failed      int
-	Sections    int
-	Incremental bool
-	Commit      string
-	Duration    time.Duration
+	Meta     Meta
+	Findings []Finding
+	Verdict  Verdict
+	Dropped  int
+	// DroppedReasons counts dropped findings by reason. It is reported in the
+	// machine block so an agent can see why coverage shrank.
+	DroppedReasons map[string]int
+	Model          string
+	Handle         string
+	Truncated      bool
+	Failed         int
+	Sections       int
+	Incremental    bool
+	Commit         string
+	Duration       time.Duration
 	// SinceSHA is the previously reviewed head when Incremental is true.
 	SinceSHA string
-	// ResolvedIDs lists finding IDs from the previous round that this round
-	// no longer reports, so an agent can see its fixes landed.
+	// ResolvedIDs lists fingerprints of previous-round findings that this
+	// round no longer reports, so an agent can see its fixes landed. The wire
+	// field stays resolved_since_last_round; matching is fingerprint-anchored
+	// so a line shift does not read as a fix.
 	ResolvedIDs []string
 	// InlinePosted is how many findings also got an inline comment.
 	InlinePosted int
@@ -214,9 +219,23 @@ func suggestionsList(findings []Finding, blockOn string) []Finding {
 	return out
 }
 
+// waivedCount counts findings a maintainer accepted.
+func waivedCount(findings []Finding) int {
+	n := 0
+	for _, f := range findings {
+		if f.Waived {
+			n++
+		}
+	}
+	return n
+}
+
 // headline returns the bolded single-line verdict with the finding counts.
 func headline(in SummaryInput, partial bool) string {
 	blocking, suggestions := partitionByBlocking(in.Findings, in.Verdict.BlockOn)
+	waived := waivedCount(in.Findings)
+	// A waived finding is neither blocking nor a suggestion: it was accepted.
+	suggestions -= waived
 
 	var head string
 	switch {
@@ -244,6 +263,9 @@ func headline(in SummaryInput, partial bool) string {
 		}
 		if suggestions > 0 {
 			counts = append(counts, pluralize(suggestions, "suggestion", "suggestions"))
+		}
+		if waived > 0 {
+			counts = append(counts, pluralize(waived, "waived finding", "waived findings"))
 		}
 	}
 	if len(counts) > 0 {
@@ -375,6 +397,13 @@ func findingsTable(findings []Finding, repo, commit string, inlinePosted int, to
 		}
 		if showNonBlocking {
 			finding += " · _non-blocking_"
+		}
+		if f.Waived {
+			finding += " · _waived"
+			if by := mdCell(f.WaivedBy); by != "" {
+				finding += " by @" + by
+			}
+			finding += "_"
 		}
 		if f.Carried {
 			finding += " · _open since previous round_"

@@ -16,14 +16,39 @@ import (
 	"github.com/ekravo/Ekravo-review/v2/internal/version"
 )
 
+// Exit codes. A review gate that failed is not a broken tool: CI needs to tell
+// "this pull request has blocking findings" (2) from "ekravo-review could not
+// run" (1).
+const (
+	exitOK       = 0
+	exitError    = 1
+	exitBlocking = 2
+)
+
 func main() {
-	// run owns every deferred cleanup (the app's worker pool, the store, the
+	// execute owns every deferred cleanup (the app's worker pool, the store, the
 	// signal handler). main only chooses the exit code afterwards so a failure
 	// never skips cleanup.
-	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	code, err := execute(os.Args[1:], os.Stdout, os.Stderr)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
 	}
+	if code != exitOK {
+		os.Exit(code)
+	}
+}
+
+// execute runs one command and maps its outcome to a process exit code. The
+// daemon paths keep the plain error contract of run; the review subcommand adds
+// the exitBlocking code a CI gate keys on.
+func execute(args []string, stdout, stderr io.Writer) (int, error) {
+	if len(args) > 0 && args[0] == "review" {
+		return runReview(args[1:], stdout, stderr)
+	}
+	if err := run(args, stdout, stderr); err != nil {
+		return exitError, err
+	}
+	return exitOK, nil
 }
 
 // migrateStore is the part of *store.Store that -migrate uses. The opener is a

@@ -153,6 +153,45 @@ func TestFindingIDStableAcrossRounds(t *testing.T) {
 	}
 }
 
+func TestMachineBlockIncludesEvidence(t *testing.T) {
+	f := Finding{
+		File: "a.go", Line: 2, Severity: High, Category: "security",
+		Title: "API is vulnerable", Fix: "Upgrade it.", Confidence: 0.9,
+		Evidence: &Evidence{
+			Query:  "is API vulnerable",
+			Answer: "advisory confirms it",
+			Sources: []Source{{
+				Title: "Advisory", URL: "https://example.com/advisory",
+			}},
+		},
+		EvidenceNote: "The advisory confirms the affected version.",
+	}
+	out := Summary(SummaryInput{
+		Meta:     Meta{Number: 1, Repo: "o/r"},
+		Findings: []Finding{f},
+		Verdict:  Decide([]Finding{f}, "high"),
+	})
+	m := extractMachine(t, out)
+	if len(m.Findings) != 1 {
+		t.Fatalf("findings = %d, want 1", len(m.Findings))
+	}
+	got := m.Findings[0]
+	if got.Evidence == nil || got.Evidence.Query != "is API vulnerable" {
+		t.Fatalf("machine evidence = %+v", got.Evidence)
+	}
+	if len(got.Evidence.Sources) != 1 || got.Evidence.Sources[0].URL != "https://example.com/advisory" {
+		t.Fatalf("machine evidence sources = %+v", got.Evidence.Sources)
+	}
+	if got.EvidenceNote != "The advisory confirms the affected version." {
+		t.Fatalf("evidence_note = %q", got.EvidenceNote)
+	}
+	for _, key := range []string{"\"evidence\"", "\"evidence_note\""} {
+		if !strings.Contains(out, key) {
+			t.Errorf("machine JSON missing %s:\n%s", key, out)
+		}
+	}
+}
+
 func TestMachineBlockSurvivesCommentTerminator(t *testing.T) {
 	f := Finding{File: "a.go", Line: 2, Severity: High, Category: "bug",
 		Title: "injects --> into html", Fix: "escape --> first", Confidence: 0.9}
@@ -228,5 +267,41 @@ func TestFailureBlockNeutralizesTerminator(t *testing.T) {
 	}
 	if !strings.Contains(m.Error, "-- >") {
 		t.Errorf("error should neutralize -->, got %q", m.Error)
+	}
+}
+
+// TestFindingFingerprintIgnoresLine proves resolution is defect-anchored while
+// display IDs stay line-anchored: a push that only shifts lines must not look
+// like a fix, and a different defect must not inherit the identity.
+func TestFindingFingerprintIgnoresLine(t *testing.T) {
+	a := Finding{File: "a.go", Line: 2, Category: "bug", Title: "Nil Deref"}
+
+	shifted := a
+	shifted.Line = 9
+	shifted.Detail = "reworded detail"
+	if a.Fingerprint() != shifted.Fingerprint() {
+		t.Errorf("fingerprint changed with the anchor line: %s vs %s",
+			a.Fingerprint(), shifted.Fingerprint())
+	}
+	if a.ID() == shifted.ID() {
+		t.Error("line-anchored ID must change when the anchor moves")
+	}
+
+	cased := a
+	cased.Title = "nil deref"
+	if a.Fingerprint() != cased.Fingerprint() {
+		t.Error("fingerprint must ignore title case")
+	}
+
+	for name, mutate := range map[string]func(f *Finding){
+		"title":    func(f *Finding) { f.Title = "Different defect" },
+		"file":     func(f *Finding) { f.File = "b.go" },
+		"category": func(f *Finding) { f.Category = "security" },
+	} {
+		other := a
+		mutate(&other)
+		if a.Fingerprint() == other.Fingerprint() {
+			t.Errorf("fingerprint collided on a different %s", name)
+		}
 	}
 }

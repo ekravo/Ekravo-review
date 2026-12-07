@@ -197,6 +197,16 @@ func (p *Pool) enqueue(key string, job Job, join bool) error {
 	return nil
 }
 
+// Busy reports whether key has a job queued or running. Callers use it to
+// refuse a duplicate request for the same work with a visible 409 instead of
+// silently coalescing it.
+func (p *Pool) Busy(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, busy := p.inflight[key]
+	return busy
+}
+
 // Inflight reports how many keys are queued or running.
 func (p *Pool) Inflight() int {
 	p.mu.Lock()

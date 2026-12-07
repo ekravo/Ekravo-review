@@ -40,6 +40,10 @@ for a public HTTPS hostname.
 - `DASHBOARD_TOKEN` is a long random value (`openssl rand -hex 32`).
 - `WEBHOOK_SECRET` is a different long random value.
 - `AUTO_APPROVE=false` and `AUTO_MERGE=false` until you trust the output.
+  With `AUTO_APPROVE=false` every review event is `COMMENT`, which carries no
+  approve/request-changes signal: anything that gates on the review state must
+  read the machine block's `status` in the review body (or `status` from
+  `/api/reviews`) instead. See [AGENT_LOOP.md](AGENT_LOOP.md).
 - The private key is mounted read-only and is not in git.
 - `DB_PATH` is on a persistent volume, not inside the container layer.
 - The reverse proxy forwards `X-Forwarded-Proto: https`.
@@ -112,7 +116,10 @@ not a horizontally scaled service.
 - `/healthz` — liveness, no dependencies.
 - `/readyz` — returns 503 if SQLite is unavailable.
 - `/api/health` — JSON with the build version.
-- `/metrics` — Prometheus counters. Served only while the dashboard is enabled:
+- `/metrics` — Prometheus series. Counters for reviews, findings, auto-merges,
+  failures, LLM calls, rate-limited requests, and dashboard triggers, plus a
+  review-duration histogram, a `severity`/`category` findings counter, and a
+  queue-depth gauge. Served only while the dashboard is enabled:
   it returns 404 when the dashboard is off (no token on a public bind, or
   `DASHBOARD_ENABLED=false`). When `DASHBOARD_TOKEN` is set it also requires
   `Authorization: Bearer <token>`, so configure the scraper accordingly.
@@ -128,6 +135,32 @@ reconciled against GitHub on startup.
 The dashboard makes no third-party request at runtime: it ships its own CSS,
 JS, and iconography, and uses the system font stack. Its Content-Security-Policy
 allows no external origin.
+
+## Review check runs and auto-merge
+
+Every completed review publishes a GitHub check run named `ekravo-review` on the
+reviewed head SHA, through the App's checks API:
+
+- `success` when the review found nothing at or above the repository's `block_on`
+  severity (waived findings never block);
+- `failure` otherwise, with up to 50 annotations (path, line, level, message) for
+  the blocking findings — GitHub's per-request cap, so a longer list is truncated
+  and the summary says so;
+- `neutral` when the review was skipped (an empty diff or only ignored files), so
+  a required check reports rather than leaving the pull request stuck on
+  "Expected".
+
+A re-review of the same commit updates the existing run instead of adding a
+second one. The check run is a reporting signal: if the App lacks the
+`checks: write` permission, or GitHub rejects the request, the bot logs a warning
+and the review itself still succeeds.
+
+Auto-merge is strict. The bot merges only when GitHub reports `success` for the
+head commit's combined status and check runs. A pending or failing verdict
+blocks, an unrecognised state blocks, and a repository with no CI configured
+(`none`) also blocks: absence of a CI verdict is not evidence of a passing one.
+To opt in, configure a CI job or a required check on the commit — the bot's own
+`ekravo-review` check counts — and auto-merge resumes.
 
 ## Failure behaviour
 

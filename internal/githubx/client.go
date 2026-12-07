@@ -73,10 +73,25 @@ var errResponseTooLarge = errors.New("github: response exceeds size limit")
 type Error struct {
 	Status  int
 	Message string
+	// RateLimited marks a 403 or 429 the client recognised as a rate-limit
+	// rejection (a 429, a 403 with no remaining quota, or a secondary rate
+	// limit). A plain 403 is an authorization refusal and stays permanent.
+	RateLimited bool
 }
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("github HTTP %d: %s", e.Status, e.Message)
+}
+
+// Transient reports whether the response is worth retrying later: a server
+// error, or a rate-limit rejection. Callers use it to requeue a review instead
+// of failing it for a condition that resolves on its own. A nil error is not
+// transient.
+func (e *Error) Transient() bool {
+	if e == nil {
+		return false
+	}
+	return e.Status >= 500 || e.Status == http.StatusTooManyRequests || e.RateLimited
 }
 
 // Client is safe for concurrent use.
@@ -536,6 +551,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body, out a
 		if wait, limited := rateLimitWait(resp, data, attempt); limited {
 			// Count and log every rate-limit response, retried or not, so the
 			// condition is observable.
+			apiErr.RateLimited = true
 			c.rateLimited.Add(1)
 			c.logger().Warn("github rate limited",
 				"method", method, "path", path, "status", resp.StatusCode,
@@ -693,6 +709,139 @@ func (c *Client) GetPullRequest(ctx context.Context, repo string, number int) (*
 		return nil, err
 	}
 	return &pr, nil
+}
+
+// CIState is the combined CI verdict for one commit, merged from GitHub's
+// commit-status and check-run APIs.
+type CIState string
+
+const (
+	// CIStateSuccess means every reported status and check run passed, or was
+	// explicitly neutral/skipped.
+	CIStateSuccess CIState = "success"
+	// CIStatePending means at least one status or check run has not finished.
+	CIStatePending CIState = "pending"
+	// CIStateFailure means at least one status or check run failed.
+	CIStateFailure CIState = "failure"
+	// CIStateNone means GitHub reported no commit statuses and no check runs,
+	// so the repository has no CI to wait for.
+	CIStateNone CIState = "none"
+)
+
+// CIStatus is the combined CI verdict GetCommitCI read for one commit.
+type CIStatus struct {
+	State     CIState
+	Statuses  int
+	CheckRuns int
+	// Failing and Pending name the contexts and check runs behind the verdict
+	// so a skipped merge can report why it was skipped.
+	Failing []string
+	Pending []string
+}
+
+// commitStatus is one entry of the legacy commit-status API.
+type commitStatus struct {
+	Context string `json:"context"`
+	State   string `json:"state"`
+}
+
+// checkRun is one entry of the checks API.
+type checkRun struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
+// failingCheckConclusions are the check-run conclusions that block a merge.
+// neutral and skipped are deliberate non-failures; an empty conclusion only
+// happens on an unfinished run, which is pending.
+var failingCheckConclusions = map[string]struct{}{
+	"failure":         {},
+	"timed_out":       {},
+	"cancelled":       {},
+	"action_required": {},
+	"startup_failure": {},
+	"stale":           {},
+}
+
+// GetCommitCI returns the combined CI verdict for sha. Both GitHub APIs are
+// consulted because a repository may report only commit statuses (classic CI),
+// only check runs (Actions and most third-party apps), or both. A 404 from
+// either endpoint means GitHub does not know the commit; it contributes no
+// evidence and the result is CIStateNone, which is NOT a pass: callers must not
+// treat it as green, and a repository without checks does not auto-merge. Any
+// other failure is returned so the caller fails closed instead of merging on a
+// verdict it could not read.
+func (c *Client) GetCommitCI(ctx context.Context, repo, sha string) (CIStatus, error) {
+	if repo == "" || sha == "" {
+		return CIStatus{}, fmt.Errorf("github: GetCommitCI: repo and sha are required")
+	}
+
+	var combined struct {
+		Statuses []commitStatus `json:"statuses"`
+	}
+	err := c.request(ctx, http.MethodGet,
+		fmt.Sprintf("/repos/%s/commits/%s/status", repo, url.PathEscape(sha)), nil, &combined)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return CIStatus{}, fmt.Errorf("github: commit status for %s: %w", sha, err)
+	}
+
+	var runs struct {
+		CheckRuns []checkRun `json:"check_runs"`
+	}
+	err = c.request(ctx, http.MethodGet,
+		fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100", repo, url.PathEscape(sha)), nil, &runs)
+	if err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			return CIStatus{}, fmt.Errorf("github: check runs for %s: %w", sha, err)
+		}
+		runs.CheckRuns = nil
+	}
+
+	return combineCI(combined.Statuses, runs.CheckRuns), nil
+}
+
+// combineCI folds the commit statuses and check runs of one commit into a
+// single verdict. A failure always wins over a pending run, and a commit with
+// nothing reported has no CI to gate on.
+func combineCI(statuses []commitStatus, runs []checkRun) CIStatus {
+	out := CIStatus{Statuses: len(statuses), CheckRuns: len(runs)}
+	failing, pending := false, false
+	for _, st := range statuses {
+		switch strings.ToLower(strings.TrimSpace(st.State)) {
+		case "success":
+		case "pending":
+			pending = true
+			out.Pending = append(out.Pending, st.Context)
+		default:
+			// failure, error, and any state this client does not know: never
+			// treat an unrecognized state as green.
+			failing = true
+			out.Failing = append(out.Failing, st.Context)
+		}
+	}
+	for _, run := range runs {
+		if !strings.EqualFold(strings.TrimSpace(run.Status), "completed") {
+			pending = true
+			out.Pending = append(out.Pending, run.Name)
+			continue
+		}
+		if _, bad := failingCheckConclusions[strings.ToLower(strings.TrimSpace(run.Conclusion))]; bad {
+			failing = true
+			out.Failing = append(out.Failing, run.Name)
+		}
+	}
+	switch {
+	case failing:
+		out.State = CIStateFailure
+	case pending:
+		out.State = CIStatePending
+	case len(statuses) == 0 && len(runs) == 0:
+		out.State = CIStateNone
+	default:
+		out.State = CIStateSuccess
+	}
+	return out
 }
 
 // ListOpenPullRequests returns every open PR in a repo.
@@ -868,6 +1017,39 @@ func (c *Client) CompareFiles(ctx context.Context, repo, base, head string) ([]C
 	return all, nil
 }
 
+// IsAncestor reports whether ancestor is part of descendant's history on the
+// same branch. GitHub's compare endpoint reports "ahead" when descendant is
+// ahead of ancestor and "identical" when they are the same commit; both mean
+// ancestor is reachable from descendant. "behind" and "diverged" do not. A
+// 404 (the commit was garbage-collected after a force-push) is not an error:
+// the caller must treat the old review as inapplicable.
+func (c *Client) IsAncestor(ctx context.Context, repo, ancestor, descendant string) (bool, error) {
+	if ancestor == "" || descendant == "" {
+		return false, nil
+	}
+	if ancestor == descendant {
+		return true, nil
+	}
+	var out struct {
+		Status string `json:"status"`
+	}
+	path := fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=1", repo, ancestor, descendant)
+	if err := c.request(ctx, http.MethodGet, path, nil, &out); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	switch out.Status {
+	case "ahead", "identical":
+		return true, nil
+	default:
+		// "behind" and "diverged" are both force-push/rewritten-history
+		// signals. An unknown status fails closed so a full review runs.
+		return false, nil
+	}
+}
+
 // MergeRequest is the body for PUT /pulls/{n}/merge.
 type MergeRequest struct {
 	CommitTitle   string `json:"commit_title,omitempty"`
@@ -900,6 +1082,30 @@ func (c *Client) CreateReview(ctx context.Context, repo string, number int, req 
 		ID int64 `json:"id"`
 	}
 	err := c.request(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, number), req, &out)
+	return out.ID, err
+}
+
+// CreateReviewComment posts one inline comment anchored to a line in the new
+// file. It is the per-comment fallback when GitHub rejects a batched review,
+// so the commit id is explicit and pins the anchor to the reviewed head.
+func (c *Client) CreateReviewComment(ctx context.Context, repo string, number int, commitID string, comment ReviewComment) (int64, error) {
+	body := struct {
+		Body     string `json:"body"`
+		CommitID string `json:"commit_id,omitempty"`
+		Path     string `json:"path"`
+		Line     int    `json:"line"`
+		Side     string `json:"side,omitempty"`
+	}{
+		Body:     comment.Body,
+		CommitID: commitID,
+		Path:     comment.Path,
+		Line:     comment.Line,
+		Side:     comment.Side,
+	}
+	var out struct {
+		ID int64 `json:"id"`
+	}
+	err := c.request(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/comments", repo, number), body, &out)
 	return out.ID, err
 }
 

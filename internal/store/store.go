@@ -35,20 +35,24 @@ type Review struct {
 	// dashboard list can rank reviews without reading the findings blob. It is
 	// never part of the JSON payload; the list endpoint exposes it as
 	// "severity" instead.
-	MaxSeverity      string    `json:"-"`
-	Model            string    `json:"model"`
-	DurationMS       int64     `json:"duration_ms"`
-	PromptTokens     int       `json:"prompt_tokens"`
-	CompletionTokens int       `json:"completion_tokens"`
-	ContextFiles     int       `json:"context_files"`
-	ContextChars     int       `json:"context_chars"`
-	ContextMS        int64     `json:"context_ms"`
-	Files            int       `json:"files"`
-	Additions        int       `json:"additions"`
-	Deletions        int       `json:"deletions"`
-	Merged           bool      `json:"merged"`
-	State            string    `json:"state"`
-	CreatedAt        time.Time `json:"created_at"`
+	MaxSeverity      string `json:"-"`
+	Model            string `json:"model"`
+	DurationMS       int64  `json:"duration_ms"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	ContextFiles     int    `json:"context_files"`
+	ContextChars     int    `json:"context_chars"`
+	ContextMS        int64  `json:"context_ms"`
+	Files            int    `json:"files"`
+	Additions        int    `json:"additions"`
+	Deletions        int    `json:"deletions"`
+	Merged           bool   `json:"merged"`
+	State            string `json:"state"`
+	// MachineJSON is the hidden machine contract rendered into the posted
+	// review body. It is stored so the dashboard API can expose the same
+	// status, coverage, and findings an agent reads from GitHub.
+	MachineJSON string    `json:"-"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // Store wraps the SQLite database.
@@ -191,6 +195,7 @@ CREATE TABLE IF NOT EXISTS reviews (
 	deletions     INTEGER NOT NULL DEFAULT 0,
 	merged        INTEGER NOT NULL DEFAULT 0,
 	state         TEXT    NOT NULL DEFAULT '',
+	machine_json  TEXT    NOT NULL DEFAULT '',
 	prompt_tokens     INTEGER NOT NULL DEFAULT 0,
 	completion_tokens INTEGER NOT NULL DEFAULT 0,
 	context_files     INTEGER NOT NULL DEFAULT 0,
@@ -243,6 +248,7 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"deletions", "INTEGER NOT NULL DEFAULT 0"},
 		{"merged", "INTEGER NOT NULL DEFAULT 0"},
 		{"state", "TEXT NOT NULL DEFAULT ''"},
+		{"machine_json", "TEXT NOT NULL DEFAULT ''"},
 		{"prompt_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"completion_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"context_files", "INTEGER NOT NULL DEFAULT 0"},
@@ -264,6 +270,11 @@ CREATE TABLE IF NOT EXISTS settings (
 		if err := backfillMaxSeverity(ctx, tx); err != nil {
 			return err
 		}
+	}
+	// Versioned schema changes (the findings lifecycle tables) are applied after
+	// the base schema so an upgrade records exactly which versions it carries.
+	if err := applyMigrations(ctx, tx); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration: %w", err)
@@ -340,8 +351,8 @@ func (s *Store) SaveReview(ctx context.Context, r *Review) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO reviews (repo, pr, title, url, head_sha, review_id, verdict, findings,
 	findings_json, max_severity, model, duration_ms, files, additions, deletions, merged, state,
-	prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	machine_json, prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
 	title         = excluded.title,
 	url           = excluded.url,
@@ -357,6 +368,7 @@ ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
 	deletions     = excluded.deletions,
 	merged        = CASE WHEN excluded.merged = 1 THEN 1 ELSE reviews.merged END,
 	state         = CASE WHEN reviews.state IN ('merged', 'closed') THEN reviews.state ELSE excluded.state END,
+	machine_json      = excluded.machine_json,
 	prompt_tokens     = excluded.prompt_tokens,
 	completion_tokens = excluded.completion_tokens,
 	context_files     = excluded.context_files,
@@ -365,10 +377,17 @@ ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
 	created_at    = excluded.created_at`,
 		r.Repo, r.PR, r.Title, r.URL, r.HeadSHA, r.ReviewID, r.Verdict, r.Findings,
 		r.FindingsJSON, r.MaxSeverity, r.Model, r.DurationMS, r.Files, r.Additions, r.Deletions,
-		merged, r.State, r.PromptTokens, r.CompletionTokens, r.ContextFiles, r.ContextChars,
+		merged, r.State, r.MachineJSON, r.PromptTokens, r.CompletionTokens, r.ContextFiles, r.ContextChars,
 		r.ContextMS, r.CreatedAt.Format(time.RFC3339))
 	if err != nil {
 		return fmt.Errorf("save review: %w", err)
+	}
+	// Return the row id so the caller can attach the durable lifecycle records
+	// to this exact review instead of guessing from (repo, pr, head_sha).
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM reviews WHERE repo = ? AND pr = ? AND head_sha = ?`,
+		r.Repo, r.PR, r.HeadSHA).Scan(&r.ID); err != nil {
+		return fmt.Errorf("save review: read id: %w", err)
 	}
 	return nil
 }
@@ -457,13 +476,13 @@ func (s *Store) IsReviewed(ctx context.Context, repo string, pr int, sha string)
 // dashboard page reads up to 100 rows. max_severity carries the one value the
 // list needs from the blob, so the query never touches it.
 const reviewSummaryColumns = `id, repo, pr, title, url, head_sha, review_id, verdict, findings,
-	max_severity, model, duration_ms, files, additions, deletions, merged, state,
+	max_severity, model, duration_ms, files, additions, deletions, merged, state, machine_json,
 	prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at`
 
 // reviewColumns is the full projection, used by the single-review paths that
 // need the stored findings.
 const reviewColumns = `id, repo, pr, title, url, head_sha, review_id, verdict, findings,
-	findings_json, max_severity, model, duration_ms, files, additions, deletions, merged, state,
+	findings_json, max_severity, model, duration_ms, files, additions, deletions, merged, state, machine_json,
 	prompt_tokens, completion_tokens, context_files, context_chars, context_ms, created_at`
 
 type scanner interface {
@@ -476,7 +495,7 @@ func scanReview(row scanner) (*Review, error) {
 	var merged int
 	if err := row.Scan(&r.ID, &r.Repo, &r.PR, &r.Title, &r.URL, &r.HeadSHA, &r.ReviewID,
 		&r.Verdict, &r.Findings, &r.FindingsJSON, &r.MaxSeverity, &r.Model, &r.DurationMS,
-		&r.Files, &r.Additions, &r.Deletions, &merged, &r.State,
+		&r.Files, &r.Additions, &r.Deletions, &merged, &r.State, &r.MachineJSON,
 		&r.PromptTokens, &r.CompletionTokens, &r.ContextFiles, &r.ContextChars,
 		&r.ContextMS, &createdAt); err != nil {
 		return nil, err
@@ -495,7 +514,7 @@ func scanReviewSummary(row scanner) (*Review, error) {
 	var merged int
 	if err := row.Scan(&r.ID, &r.Repo, &r.PR, &r.Title, &r.URL, &r.HeadSHA, &r.ReviewID,
 		&r.Verdict, &r.Findings, &r.MaxSeverity, &r.Model, &r.DurationMS,
-		&r.Files, &r.Additions, &r.Deletions, &merged, &r.State,
+		&r.Files, &r.Additions, &r.Deletions, &merged, &r.State, &r.MachineJSON,
 		&r.PromptTokens, &r.CompletionTokens, &r.ContextFiles, &r.ContextChars,
 		&r.ContextMS, &createdAt); err != nil {
 		return nil, err
@@ -518,6 +537,55 @@ func (s *Store) LatestReview(ctx context.Context, repo string, pr int) (*Review,
 		return nil, false, fmt.Errorf("latest review: %w", err)
 	}
 	return r, true, nil
+}
+
+// LatestReviewForHead returns the newest review that actually applies to
+// headSHA. An exact head match always wins: it is the previous round of a
+// forced recheck of the same commit. Otherwise a review is eligible only when
+// isAncestor confirms its head is an ancestor of headSHA, so a force-push that
+// rewrote history cannot make a review from the discarded branch the base for
+// an incremental review or carry-forward step.
+//
+// headSHA empty preserves the legacy PR-only behaviour. A nil isAncestor means
+// only an exact match is accepted; callers that cannot establish ancestry must
+// fall back to a full review rather than trusting the newest row.
+func (s *Store) LatestReviewForHead(ctx context.Context, repo string, pr int, headSHA string, isAncestor func(string) bool) (*Review, bool, error) {
+	if strings.TrimSpace(headSHA) == "" {
+		return s.LatestReview(ctx, repo, pr)
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+reviewColumns+` FROM reviews WHERE repo = ? AND pr = ? ORDER BY id DESC`, repo, pr)
+	if err != nil {
+		return nil, false, fmt.Errorf("latest review for head: %w", err)
+	}
+	defer rows.Close()
+
+	var candidates []*Review
+	for rows.Next() {
+		r, err := scanReview(rows)
+		if err != nil {
+			return nil, false, fmt.Errorf("latest review for head: %w", err)
+		}
+		candidates = append(candidates, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("latest review for head: %w", err)
+	}
+
+	for _, r := range candidates {
+		if r.HeadSHA == headSHA {
+			return r, true, nil
+		}
+	}
+	if isAncestor == nil {
+		return nil, false, nil
+	}
+	for _, r := range candidates {
+		if r.HeadSHA != "" && isAncestor(r.HeadSHA) {
+			return r, true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // ReviewByID loads one review, including its stored findings.
@@ -633,9 +701,11 @@ func (s *Store) ReviewCounts(ctx context.Context, query string) (map[string]int,
 }
 
 // ActiveReviewCounts groups reviews that are still live by verdict. Merged and
-// closed pull requests are excluded so Now/Next totals stay actionable.
+// closed pull requests are excluded so Now/Next totals stay actionable, and so
+// are "skipped" rows: a review that had nothing to look at is finished work,
+// not an open item that would inflate the Now column forever.
 func (s *Store) ActiveReviewCounts(ctx context.Context, query string) (map[string]int, error) {
-	where := "state NOT IN ('merged', 'closed')"
+	where := "state NOT IN ('merged', 'closed') AND verdict <> 'skipped'"
 	args := []any{}
 	if q := strings.TrimSpace(query); q != "" {
 		like := "%" + q + "%"

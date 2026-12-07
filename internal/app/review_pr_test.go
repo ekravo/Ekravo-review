@@ -47,6 +47,31 @@ type githubStub struct {
 	comments []string
 	merges   int
 	getPRs   int
+	// compare and tree back the incremental-review endpoints. compareStatus is
+	// what GitHub's compare endpoint reports; "ahead" means the old head is an
+	// ancestor of the new one, "diverged" models a force-push.
+	compare       []githubx.ChangedFile
+	compareStatus string
+	tree          []string
+	// rejectReviewComments makes the batch review return 422 when it carries
+	// inline comments, like GitHub does for an anchor outside the diff.
+	rejectReviewComments bool
+	// reviewComments records comments posted through the individual endpoint.
+	reviewComments []githubx.ReviewComment
+	// ciState is the combined commit status the stub reports ("success",
+	// "pending", "failure", or "none" for no statuses at all). checkRuns is what
+	// the check-runs endpoint reports.
+	ciState       string
+	checkRuns     []map[string]string
+	ciStatusCalls int
+	// checks records the check-run payloads ReviewPR publishes for the head SHA.
+	checks []githubx.CheckRunRequest
+	// blockGetPR makes GET /pulls/7 hang until the request context ends, so a
+	// test can drive a review into its deadline.
+	blockGetPR bool
+	// failGetPRStatus makes GET /pulls/7 answer that HTTP status, so a test can
+	// drive a review into a transient GitHub failure.
+	failGetPRStatus int
 }
 
 func newGitHubStub() *githubStub {
@@ -67,7 +92,9 @@ func newGitHubStub() *githubStub {
 	pr.User.Login = "dev"
 
 	return &githubStub{
-		pr: pr,
+		pr:            pr,
+		ciState:       "success",
+		compareStatus: "ahead",
 		files: []githubx.ChangedFile{{
 			Filename: "changed.go", Status: "modified", Additions: 1,
 			Patch: changedGoPatch,
@@ -77,6 +104,16 @@ func newGitHubStub() *githubStub {
 
 func (g *githubStub) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The blocking path is handled before the handler takes the mutex: the
+		// test must stay able to read counters while the request hangs.
+		if g.blocksGetPR() && r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7" {
+			g.mu.Lock()
+			g.getPRs++
+			g.mu.Unlock()
+			<-r.Context().Done()
+			return
+		}
+
 		g.mu.Lock()
 		defer g.mu.Unlock()
 
@@ -92,8 +129,23 @@ func (g *githubStub) handler() http.Handler {
 		}
 
 		switch {
+		case r.Method == http.MethodGet && path == "/repos/o/r/commits/"+testSHA+"/status":
+			g.ciStatusCalls++
+			statuses := []any{}
+			if g.ciState != "none" {
+				statuses = append(statuses, map[string]string{"context": "ci/build", "state": g.ciState})
+			}
+			writeJSON(map[string]any{"state": g.ciState, "total_count": len(statuses), "statuses": statuses})
+		case r.Method == http.MethodGet && path == "/repos/o/r/commits/"+testSHA+"/check-runs":
+			writeJSON(map[string]any{"total_count": len(g.checkRuns), "check_runs": g.checkRuns})
 		case r.Method == http.MethodGet && path == "/repos/o/r/pulls/7":
 			g.getPRs++
+			if g.failGetPRStatus != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(g.failGetPRStatus)
+				_, _ = w.Write([]byte(`{"message":"upstream exploded"}`))
+				return
+			}
 			writeJSON(g.pr)
 		case r.Method == http.MethodGet && path == "/repos/o/r/pulls/7/files":
 			if page := r.URL.Query().Get("page"); page != "" && page != "1" {
@@ -101,9 +153,26 @@ func (g *githubStub) handler() http.Handler {
 				return
 			}
 			writeJSON(g.files)
+		case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/o/r/compare/"):
+			writeJSON(map[string]any{"status": g.compareStatus, "files": g.compare})
+		case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/o/r/git/trees/"):
+			tree := make([]map[string]string, 0, len(g.tree))
+			for _, p := range g.tree {
+				tree = append(tree, map[string]string{"path": p, "type": "blob"})
+			}
+			writeJSON(map[string]any{"tree": tree, "truncated": false})
 		case r.Method == http.MethodGet && path == "/repos/o/r/contents/.ekravo.yml":
 			// No per-repo config: ReviewPR must fall back to the defaults.
 			notFound()
+		case r.Method == http.MethodPost && path == "/repos/o/r/check-runs":
+			var req githubx.CheckRunRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"bad request"}`))
+				return
+			}
+			g.checks = append(g.checks, req)
+			writeJSON(map[string]int{"id": 8})
 		case r.Method == http.MethodPost && path == "/repos/o/r/pulls/7/reviews":
 			var req githubx.ReviewRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -111,8 +180,23 @@ func (g *githubStub) handler() http.Handler {
 				_, _ = w.Write([]byte(`{"message":"bad request"}`))
 				return
 			}
+			if g.rejectReviewComments && len(req.Comments) > 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"message":"pull_request_review_thread.line is not part of the diff"}`))
+				return
+			}
 			g.creates = append(g.creates, req)
 			writeJSON(map[string]int{"id": 900})
+		case r.Method == http.MethodPost && path == "/repos/o/r/pulls/7/comments":
+			var req githubx.ReviewComment
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"bad request"}`))
+				return
+			}
+			g.reviewComments = append(g.reviewComments, req)
+			writeJSON(map[string]int{"id": 1})
 		case r.Method == http.MethodDelete && strings.HasPrefix(path, "/repos/o/r/pulls/7/reviews/"):
 			id, _ := strconv.ParseInt(pathpkg.Base(path), 10, 64)
 			g.deletes = append(g.deletes, id)
@@ -246,6 +330,54 @@ func (f *reviewFixture) assertNothingPosted(t *testing.T) {
 	if got := f.lm.callCount(); got != 0 {
 		t.Fatalf("skipped review called the model %d time(s)", got)
 	}
+}
+
+// setCI sets the CI verdict the stub reports for the reviewed head SHA.
+func (g *githubStub) setCI(state string, runs ...map[string]string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.ciState = state
+	g.checkRuns = runs
+}
+
+// setBlockGetPR makes every GET /pulls/7 hang until the request ends.
+func (g *githubStub) setBlockGetPR(block bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.blockGetPR = block
+}
+
+// setFailGetPR makes every GET /pulls/7 answer status.
+func (g *githubStub) setFailGetPR(status int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.failGetPRStatus = status
+}
+
+func (g *githubStub) blocksGetPR() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.blockGetPR
+}
+
+// counts returns the PR fetch count and the CI status fetch count.
+func (g *githubStub) counts() (getPRs, ciStatusCalls int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.getPRs, g.ciStatusCalls
+}
+
+func (f *reviewFixture) individualComments() []githubx.ReviewComment {
+	f.gh.mu.Lock()
+	defer f.gh.mu.Unlock()
+	return append([]githubx.ReviewComment(nil), f.gh.reviewComments...)
+}
+
+// publishedChecks returns the check-run payloads the review published.
+func (f *reviewFixture) publishedChecks() []githubx.CheckRunRequest {
+	f.gh.mu.Lock()
+	defer f.gh.mu.Unlock()
+	return append([]githubx.CheckRunRequest(nil), f.gh.checks...)
 }
 
 func (f *reviewFixture) latestReview(t *testing.T) *store.Review {
@@ -435,6 +567,45 @@ func TestReviewPRDropsFindingsOutsideTheDiff(t *testing.T) {
 	}
 	if strings.Contains(latest.FindingsJSON, "ghost.go") {
 		t.Fatalf("finding for a file outside the diff was stored: %s", latest.FindingsJSON)
+	}
+}
+
+func TestReviewPRPostsIndividualCommentsWhenBatchReviewIsRejected(t *testing.T) {
+	f := newReviewFixture(t)
+	// GitHub rejects a batched review whose inline anchor it cannot place.
+	f.gh.rejectReviewComments = true
+	f.lm.responses = []string{`{"findings":[
+		{"file":"changed.go","line":2,"severity":"medium","category":"quality","confidence":0.9,
+		 "title":"Use a clearer helper name","detail":"Target is terse.","fix":"Rename it."},
+		{"file":"changed.go","line":2,"severity":"low","category":"docs","confidence":0.9,
+		 "title":"Document the helper","detail":"No doc comment.","fix":"Add a comment."}
+	]}`}
+
+	if err := f.app.ReviewPR(context.Background(), testRepo, testPR, false); err != nil {
+		t.Fatalf("ReviewPR: %v", err)
+	}
+
+	creates, _, _, _, _ := f.snapshot()
+	if len(creates) != 1 {
+		t.Fatalf("posted %d summary reviews, want 1", len(creates))
+	}
+	if len(creates[0].Comments) != 0 {
+		t.Fatalf("summary retry still carried inline comments: %+v", creates[0].Comments)
+	}
+
+	comments := f.individualComments()
+	if len(comments) != 2 {
+		t.Fatalf("individual comments = %d, want 2 (comments were dropped after the 422)", len(comments))
+	}
+	for _, c := range comments {
+		if c.Path != "changed.go" || c.Line != 2 || c.Side != "RIGHT" || c.Body == "" {
+			t.Fatalf("individual comment = %+v, want changed.go:2 RIGHT with a body", c)
+		}
+	}
+
+	latest := f.latestReview(t)
+	if latest.Findings != 2 {
+		t.Fatalf("stored findings = %d, want 2", latest.Findings)
 	}
 }
 
@@ -660,5 +831,149 @@ func TestReviewPRVerifiesFindingsBeforePosting(t *testing.T) {
 	}
 	if len(stored) != 1 || stored[0].Title != "Use a clearer helper name" {
 		t.Fatalf("stored findings = %+v, want only the surviving finding", stored)
+	}
+}
+
+// testMachine is the subset of the machine block these tests gate on.
+type testMachine struct {
+	Status        string `json:"status"`
+	Verdict       string `json:"verdict"`
+	BlockingCount int    `json:"blocking"`
+	Waived        int    `json:"waived"`
+	Coverage      struct {
+		Truncated bool `json:"truncated"`
+		Complete  bool `json:"complete"`
+	} `json:"coverage"`
+	Resolved []string `json:"resolved_since_last_round"`
+}
+
+// machineBlockOf decodes the hidden machine block of a posted review body.
+func machineBlockOf(t *testing.T, body string) testMachine {
+	t.Helper()
+	const marker = "<!-- ekravo-review:v1"
+	start := strings.Index(body, marker)
+	if start < 0 {
+		t.Fatalf("no machine block in review body:\n%s", body)
+	}
+	rest := body[start+len(marker):]
+	end := strings.Index(rest, "-->")
+	if end < 0 {
+		t.Fatalf("unterminated machine block in review body:\n%s", body)
+	}
+	var out testMachine
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rest[:end])), &out); err != nil {
+		t.Fatalf("machine block json: %v", err)
+	}
+	return out
+}
+
+// A review that only saw part of the diff must say so: the machine status is
+// incomplete and auto-merge refuses, even when the model found nothing.
+func TestReviewPRMarksIncompleteCoverage(t *testing.T) {
+	cases := map[string]func(f *reviewFixture){
+		"hunk trimmed by the line cap": func(f *reviewFixture) {
+			// changedGoPatch holds two lines; a cap of one cuts the added line.
+			f.app.cfg.Bot.MaxLinesPerFile = 1
+		},
+		"file without a patch": func(f *reviewFixture) {
+			f.gh.files = append(f.gh.files, githubx.ChangedFile{
+				Filename: "logo.png", Status: "modified",
+			})
+		},
+		"file dropped by the file limit": func(f *reviewFixture) {
+			f.app.cfg.Bot.MaxFiles = 1
+			f.gh.files = append(f.gh.files, githubx.ChangedFile{
+				Filename: "other.go", Status: "modified", Patch: changedGoPatch,
+			})
+		},
+	}
+
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newReviewFixture(t)
+			f.app.cfg.Bot.AutoMerge = true
+			mutate(f)
+
+			if err := f.app.ReviewPR(context.Background(), testRepo, testPR, false); err != nil {
+				t.Fatalf("ReviewPR: %v", err)
+			}
+
+			creates, _, _, merges, _ := f.snapshot()
+			if len(creates) != 1 {
+				t.Fatalf("posted %d reviews, want 1", len(creates))
+			}
+			m := machineBlockOf(t, creates[0].Body)
+			if m.Status != "incomplete" {
+				t.Fatalf("status = %q, want incomplete (verdict %q)", m.Status, m.Verdict)
+			}
+			if !m.Coverage.Truncated || m.Coverage.Complete {
+				t.Fatalf("coverage = %+v, want truncated and not complete", m.Coverage)
+			}
+			if merges != 0 {
+				t.Fatalf("auto-merge ran on an incomplete review (%d merges)", merges)
+			}
+
+			// The check run is the merge gate: an incomplete review must not go
+			// green, or a required pass check would let the partial review merge.
+			checks := f.publishedChecks()
+			if len(checks) != 1 {
+				t.Fatalf("published %d check runs, want 1", len(checks))
+			}
+			if checks[0].Conclusion != githubx.CheckConclusionNeutral {
+				t.Fatalf("check conclusion = %q, want neutral", checks[0].Conclusion)
+			}
+			if checks[0].Output == nil || checks[0].Output.Title != "Incomplete review" {
+				t.Fatalf("check output = %+v, want an incomplete-review title", checks[0].Output)
+			}
+		})
+	}
+}
+
+// A deleted file is not "untouched": its finding must resolve, not carry the
+// PR red forever.
+func TestReviewPRResolvesFindingOnDeletedFile(t *testing.T) {
+	f := newReviewFixture(t)
+	// The previous round reviewed an older head and left a blocking finding in
+	// a file this PR has since deleted.
+	f.gh.pr.Head.SHA = testSHA
+	prior := []review.Finding{{
+		File: "gone.go", Line: 10, Severity: review.High, Category: "bug",
+		Title: "Target dereferences nil", Fix: "Guard it.",
+	}}
+	findingsJSON, err := json.Marshal(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.app.st.SaveReview(context.Background(), &store.Review{
+		Repo: testRepo, PR: testPR, HeadSHA: "old-sha", ReviewID: 77, State: "open",
+		Verdict: "changes", FindingsJSON: string(findingsJSON),
+	}); err != nil {
+		t.Fatalf("seed review: %v", err)
+	}
+
+	// The incremental compare shows only an unrelated file; the head tree no
+	// longer holds gone.go.
+	f.gh.compare = []githubx.ChangedFile{{
+		Filename: "changed.go", Status: "modified", Patch: changedGoPatch,
+	}}
+	f.gh.tree = []string{"changed.go"}
+
+	if err := f.app.ReviewPR(context.Background(), testRepo, testPR, false); err != nil {
+		t.Fatalf("ReviewPR: %v", err)
+	}
+
+	creates, _, _, _, _ := f.snapshot()
+	if len(creates) != 1 {
+		t.Fatalf("posted %d reviews, want 1", len(creates))
+	}
+	m := machineBlockOf(t, creates[0].Body)
+	if m.Status == "action_required" {
+		t.Fatalf("status = %q: the deleted file's blocker was carried", m.Status)
+	}
+	if len(m.Resolved) != 1 || m.Resolved[0] != prior[0].Fingerprint() {
+		t.Fatalf("resolved_since_last_round = %v, want [%s]", m.Resolved, prior[0].Fingerprint())
+	}
+	if strings.Contains(creates[0].Body, "gone.go") {
+		t.Fatalf("deleted file still reported as a finding:\n%s", creates[0].Body)
 	}
 }

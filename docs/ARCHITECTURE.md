@@ -73,7 +73,7 @@ authorization check in `handleCommand`.
 | `internal/research` | Web-evidence verification client. |
 | `internal/diff` | Diff parsing into files, hunks, and chunks. |
 | `internal/webui` | Embedded dashboard assets and handler. |
-| `internal/version` | Build version, commit, and date, set by `-ldflags`. |
+| `internal/version` | Build version, commit, and date: stamped by `-ldflags`, with the module version as a fallback for `go install module@version`. |
 
 ## Verdict logic
 

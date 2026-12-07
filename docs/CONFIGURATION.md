@@ -76,7 +76,7 @@ server. GitHub Enterprise Server normally serves the API at
 |---|---|---|
 | `BOT_HANDLE` | `ekravo-review` | The App's username, used to parse `@handle` commands. |
 | `REPO_URL` | `https://github.com/ekravo/Ekravo-review` | Shown in review footers. |
-| `AUTO_APPROVE` | `false` | Submit `APPROVE`/`REQUEST_CHANGES` instead of `COMMENT`. |
+| `AUTO_APPROVE` | `false` | Submit `APPROVE`/`REQUEST_CHANGES` instead of `COMMENT`. With `false` every review is a `COMMENT`, so an automated consumer must gate on the machine block's `status` (or the `status` field of `/api/reviews`) instead of the GitHub review state. See [AGENT_LOOP.md](AGENT_LOOP.md#verdicts-and-github-review-events). |
 | `AUTO_MERGE` | `false` | Merge a PR only when the review approves it and GitHub reports the commit mergeable and clean. |
 | `AUTO_MERGE_METHOD` | `merge` | `merge`, `squash`, or `rebase`. |
 | `SKIP_DRAFT_PRS` | `true` | Skip draft pull requests. |
@@ -185,6 +185,22 @@ logs an error and the dashboard is disabled, so every dashboard route returns
 Because a reverse proxy or tunnel can reach a loopback port, an empty token is
 not an authentication boundary once anything else can reach the port. Set
 `DASHBOARD_TOKEN` whenever the dashboard can be proxied.
+
+### Rate limiting
+
+| Variable | Default | Description |
+|---|---|---|
+| `RATE_LIMIT_ENABLED` | `true` | Token-bucket limiter for dashboard writes, webhook deliveries, and bot commands. |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Sustained requests per minute for one caller (dashboard or webhook client address, or GitHub login for commands). |
+| `RATE_LIMIT_BURST` | `20` | Back-to-back requests one caller may make. |
+
+Dashboard writes and signed webhook deliveries are keyed by the connection's
+remote address; bot commands are keyed by the commenter's GitHub login.
+Over-budget dashboard writes and webhook deliveries answer `429` with
+`Retry-After` (the refused delivery stays eligible for GitHub's retry);
+over-budget commands are dropped and logged. `/metrics`, `/api/health`,
+`/healthz` and `/readyz` are never limited. Set `RATE_LIMIT_ENABLED=false` only
+when a trusted proxy already does this.
 
 ### Storage and logging
 

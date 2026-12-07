@@ -23,6 +23,7 @@ type Config struct {
 	Research  Research
 	Dashboard Dashboard
 	Store     Store
+	RateLimit RateLimit
 	Log       Log
 }
 
@@ -199,11 +200,61 @@ type Research struct {
 type Dashboard struct {
 	Enabled bool
 	Token   string
+	// MetricsToken is the bearer credential for /metrics. When empty the
+	// dashboard token is used instead, so an operator who already protects the
+	// dashboard needs no extra configuration. /metrics is always served while
+	// the process is up: disabling the dashboard must not blind monitoring.
+	MetricsToken string
+	// PublicOrigin is the externally visible origin of this deployment
+	// ("https://review.example.com"). Behind a TLS-terminating proxy r.Host is
+	// the internal upstream address, so the CSRF origin check needs the public
+	// origin to compare against.
+	PublicOrigin string
 }
 
 type Store struct {
 	Path            string
 	LegacyStateFile string
+}
+
+// Rate-limit defaults. They are exported so the HTTP server and the docs share
+// one source of truth.
+const (
+	DefaultRateLimitPerMinute = 60
+	DefaultRateLimitBurst     = 20
+)
+
+// RateLimit bounds how often one caller may drive the bot. It applies to
+// dashboard writes (keyed by the connection's remote address) and to bot
+// commands (keyed by the GitHub login of the commenter). /metrics and the health
+// endpoints are never rate-limited, so monitoring keeps working during an
+// abuse burst.
+type RateLimit struct {
+	// Enabled is tri-state: nil keeps the documented default (on), so a Config
+	// literal built by an embedder or a test cannot silently switch the limiter
+	// off.
+	Enabled   *bool
+	PerMinute int
+	Burst     int
+}
+
+// LimitsEnabled reports whether the limiter runs. Unset keeps the default (on).
+func (r RateLimit) LimitsEnabled() bool { return r.Enabled == nil || *r.Enabled }
+
+// PerMinuteOrDefault is the sustained per-caller request rate.
+func (r RateLimit) PerMinuteOrDefault() int {
+	if r.PerMinute > 0 {
+		return r.PerMinute
+	}
+	return DefaultRateLimitPerMinute
+}
+
+// BurstOrDefault is how many requests one caller may make back to back.
+func (r RateLimit) BurstOrDefault() int {
+	if r.Burst > 0 {
+		return r.Burst
+	}
+	return DefaultRateLimitBurst
 }
 
 type Log struct {
@@ -282,12 +333,19 @@ func Load() (*Config, error) {
 			MaxResults: envInt("WEB_RESEARCH_RESULTS", 4),
 		},
 		Dashboard: Dashboard{
-			Enabled: envBool("DASHBOARD_ENABLED", true),
-			Token:   os.Getenv("DASHBOARD_TOKEN"),
+			Enabled:      envBool("DASHBOARD_ENABLED", true),
+			Token:        os.Getenv("DASHBOARD_TOKEN"),
+			MetricsToken: os.Getenv("METRICS_TOKEN"),
+			PublicOrigin: strings.TrimSpace(os.Getenv("PUBLIC_ORIGIN")),
 		},
 		Store: Store{
 			Path:            envString("DB_PATH", "ekravo-review.db"),
 			LegacyStateFile: envString("STATE_FILE", ".processed_prs.json"),
+		},
+		RateLimit: RateLimit{
+			Enabled:   envBoolPtr("RATE_LIMIT_ENABLED", true),
+			PerMinute: envInt("RATE_LIMIT_PER_MINUTE", DefaultRateLimitPerMinute),
+			Burst:     envInt("RATE_LIMIT_BURST", DefaultRateLimitBurst),
 		},
 		Log: Log{
 			Level:  strings.ToUpper(envString("LOG_LEVEL", "INFO")),
@@ -388,6 +446,11 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Bot.WebhookSecret) > 0 && len(c.Bot.WebhookSecret) < 16 {
 		problems = append(problems, "WEBHOOK_SECRET should be at least 16 characters")
+	}
+	if c.Dashboard.PublicOrigin != "" {
+		if _, err := ParsePublicOrigin(c.Dashboard.PublicOrigin); err != nil {
+			problems = append(problems, fmt.Sprintf("PUBLIC_ORIGIN is not usable: %v", err))
+		}
 	}
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))
@@ -723,6 +786,39 @@ func ValidateEndpointURL(rawURL string, extraHosts []string) error {
 // Enterprise or test double. It reuses the ValidateEndpointURL rule shape but
 // does not restrict the host, because GitHub Enterprise servers are arbitrary
 // operator-chosen hostnames and there is no allowlist.
+// ParsePublicOrigin validates the externally visible origin of a deployment
+// (PUBLIC_ORIGIN). An origin is scheme plus host and optional port: a path,
+// query, fragment, or userinfo would make the CSRF comparison ambiguous, so
+// they are rejected instead of silently ignored.
+func ParsePublicOrigin(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("origin is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("origin %q: %w", trimmed, err)
+	}
+	switch u.Scheme {
+	case "http", "https":
+	default:
+		return nil, fmt.Errorf("origin %q: scheme %q is not allowed (want http or https)", trimmed, u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("origin %q: missing host", trimmed)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("origin %q: must not carry credentials", trimmed)
+	}
+	if p := strings.TrimSuffix(u.Path, "/"); p != "" {
+		return nil, fmt.Errorf("origin %q: must not carry a path", trimmed)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("origin %q: must not carry a query or fragment", trimmed)
+	}
+	return u, nil
+}
+
 func ValidateGitHubAPIURL(rawURL string) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {

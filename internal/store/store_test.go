@@ -264,3 +264,82 @@ VALUES ('o/r', 1, 's1', '2024-01-01T00:00:00Z');
 		t.Fatalf("rows = %d, want 1 (seed row must be untouched)", count)
 	}
 }
+
+// TestLatestReviewForHeadIgnoresRewrittenHistory covers R-11: after a
+// force-push the newest row belongs to the discarded branch, so a PR-only
+// query returns a review that must not be used as the base for an incremental
+// review. The ancestry-aware lookup picks the review whose head is actually an
+// ancestor of the new head.
+func TestLatestReviewForHeadIgnoresRewrittenHistory(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	for _, r := range []*Review{
+		{Repo: "o/r", PR: 1, HeadSHA: "base-sha", ReviewID: 1, Verdict: "approve"},
+		{Repo: "o/r", PR: 1, HeadSHA: "discarded-head", ReviewID: 2, Verdict: "changes"},
+	} {
+		if err := s.SaveReview(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The force-pushed head descends from base-sha, not from the discarded
+	// branch head that is newest by id.
+	ancestors := map[string]bool{"base-sha": true, "discarded-head": false}
+	got, found, err := s.LatestReviewForHead(ctx, "o/r", 1, "new-head",
+		func(sha string) bool { return ancestors[sha] })
+	if err != nil || !found {
+		t.Fatalf("LatestReviewForHead = %+v, %v, %v", got, found, err)
+	}
+	if got.HeadSHA != "base-sha" || got.ReviewID != 1 {
+		t.Fatalf("force-push selected %+v, want base-sha review", got)
+	}
+
+	// An exact head match wins over any older ancestor: this is the forced
+	// recheck path for the same commit.
+	got, found, err = s.LatestReviewForHead(ctx, "o/r", 1, "discarded-head",
+		func(string) bool { return true })
+	if err != nil || !found || got.HeadSHA != "discarded-head" {
+		t.Fatalf("exact head match = %+v, %v, %v", got, found, err)
+	}
+
+	// Without an ancestry oracle only an exact match is trusted, so an
+	// unknown head falls back to a full review instead of the newest row.
+	if _, found, err := s.LatestReviewForHead(ctx, "o/r", 1, "new-head", nil); err != nil || found {
+		t.Fatalf("nil ancestry lookup = found %v, err %v; want no prior", found, err)
+	}
+
+	// An empty head keeps the legacy PR-only behaviour.
+	got, found, err = s.LatestReviewForHead(ctx, "o/r", 1, "", nil)
+	if err != nil || !found || got.HeadSHA != "discarded-head" {
+		t.Fatalf("empty head = %+v, %v, %v", got, found, err)
+	}
+}
+
+// TestReviewMachineJSONRoundTrip keeps the dashboard's status/coverage/machine
+// fields backed by what was actually posted, on both list and detail paths.
+func TestReviewMachineJSONRoundTrip(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	const machine = `{"schema":1,"pr":4,"repo":"o/r","head_sha":"sha4","status":"incomplete","verdict":"changes","coverage":{"complete":false,"truncated":true,"sections_total":2,"sections_failed":1,"incremental":false,"dropped":0,"inline_posted":0},"findings":[]}`
+	if err := s.SaveReview(ctx, &Review{
+		Repo: "o/r", PR: 4, HeadSHA: "sha4", Verdict: "changes", MachineJSON: machine,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	list, _, err := s.ListReviews(ctx, ReviewFilter{Limit: 10})
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if list[0].MachineJSON != machine {
+		t.Fatalf("list machine JSON = %q", list[0].MachineJSON)
+	}
+
+	detail, found, err := s.ReviewByID(ctx, list[0].ID)
+	if err != nil || !found {
+		t.Fatalf("ReviewByID = %v, %v", found, err)
+	}
+	if detail.MachineJSON != machine {
+		t.Fatalf("detail machine JSON = %q", detail.MachineJSON)
+	}
+}
