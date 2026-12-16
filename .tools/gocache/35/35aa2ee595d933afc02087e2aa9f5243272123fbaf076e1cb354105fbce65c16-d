@@ -1,0 +1,12 @@
+# test log
+getenv GOTMPDIR
+getenv TMPDIR
+getenv PATH
+stat /workspace/worktrees/941929d9-955b-4864-9631-4f0c2ad5c51b/.tools/go/bin/go
+open /dev/null
+getenv PWD
+open /workspace/worktrees/941929d9-955b-4864-9631-4f0c2ad5c51b/.tools/go/bin/go
+stat ../..
+open /dev/null
+open /tmp/TestLdflagsOverrideBuildMetadata3099092425/001/ekravo-review
+open /tmp
