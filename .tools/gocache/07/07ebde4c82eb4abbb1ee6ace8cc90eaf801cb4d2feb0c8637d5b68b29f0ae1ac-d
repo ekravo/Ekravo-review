@@ -1,0 +1,26 @@
+# test log
+open /proc/sys/net/core/somaxconn
+getenv LLM_ALLOWED_HOSTS
+getenv HTTP_PROXY
+getenv http_proxy
+getenv HTTPS_PROXY
+getenv https_proxy
+getenv NO_PROXY
+getenv no_proxy
+getenv REQUEST_METHOD
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS
+getenv LLM_ALLOWED_HOSTS

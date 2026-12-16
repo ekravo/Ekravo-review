@@ -1,0 +1,12 @@
+./arena.go
+./certificate.go
+./eof_extra.go
+./error_rank.go
+./fragility.go
+./fresh.go
+./frontier.go
+./lookahead.go
+./ownership.go
+./projection.go
+./scanner.go
+./token_edit.go

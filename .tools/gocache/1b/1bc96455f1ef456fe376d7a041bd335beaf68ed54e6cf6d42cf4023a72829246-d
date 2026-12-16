@@ -1,0 +1,17 @@
+./evidence.go
+./findings.go
+./machine.go
+./payload.go
+./prompts.go
+./render.go
+./schema.go
+./context_test.go
+./dropped_reasons_test.go
+./evidence_test.go
+./findings_test.go
+./machine_test.go
+./payload_test.go
+./prompts_test.go
+./render_test.go
+./typo_test.go
+./waiver_test.go

@@ -1,0 +1,371 @@
+name: grammar receipts
+
+# One gts-grammar-receipt/v1 receipt per grammar, uploaded as a workflow
+# artifact. Receipts are never committed. Trusted events may use configured
+# runners; fork pull requests use GitHub-hosted runners. No secrets are needed.
+#
+# The corpus lock is not committed: blocker receipts under cgo_harness assert
+# that the repository has no corpus_sources.lock. Each run reads it from the
+# `corpus_lock_url` input or the GTS_CORPUS_LOCK_URL repository variable and
+# checks it against the digest in cgo_harness/perf_scan/corpus_sources.lock.sha256
+# (scripts/fetch_grammar_receipt_lock.sh). The URL is not a secret: the lock lists
+# only public repositories, and the digest is what authenticates it.
+# Without a URL, dispatch, schedule,
+# and release runs fail; pull request runs skip the receipt jobs.
+#
+# Triggers
+#   workflow_dispatch  the `grammars` input: "smoke", "all", or a list such as "go,python"
+#   schedule, release  all 206 default grammars plus Lean 4, a few at a time
+#   pull_request       the grammars whose files the pull request changes (at
+#                      most 8), or a 3-grammar smoke set when it changes none
+
+on:
+  workflow_dispatch:
+    inputs:
+      grammars:
+        description: 'Grammars to run: "smoke", "all" (207), or a comma-separated list such as "go,python"'
+        required: false
+        default: smoke
+        type: string
+      max_parallel:
+        description: "Jobs at a time (1 to 8)"
+        required: false
+        default: "6"
+        type: string
+      corpus_lock_url:
+        description: "https URL of the corpus lock; overrides the GTS_CORPUS_LOCK_URL repository variable"
+        required: false
+        default: ""
+        type: string
+      triage:
+        description: "Shrink fresh mismatches and upload their witnesses with each receipt"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "41 9 * * 1"
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - .github/workflows/grammar-receipts.yml
+      - scripts/plan_grammar_receipts.py
+      - scripts/fetch_grammar_receipt_lock.sh
+      - scripts/summarize_grammar_receipts.py
+      - cgo_harness/**
+      - grammars/**
+      - internal/**
+      - "*.go"
+      - go.mod
+      - go.sum
+
+permissions:
+  contents: read
+
+concurrency:
+  group: grammar-receipts-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# VM runner services can share HOME and /tmp. Isolate their native Go
+# caches and scratch, and disable setup-go archives, which retain producer
+# paths. Hosted runners keep their standard cache paths and warm builds.
+env:
+  GOWORK: 'off'
+  GOMAXPROCS: '2'
+  GOFLAGS: '-p=1'
+  # Each receipt has an 8 GiB Docker limit; the matrix bounds job count.
+  GTS_GRAMMAR_RECEIPT_ALLOW_CONCURRENT: '1'
+  GTS_IMAGE_TAG: gotreesitter/cgo-harness:go1.25-local
+
+jobs:
+  plan:
+    # Scheduled and release runs belong to the upstream repository only.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.repository == 'odvcencio/gotreesitter'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GTS_RUNNER_LABELS != '' && fromJSON(vars.GTS_RUNNER_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      mode: ${{ steps.plan.outputs.mode }}
+      parallel: ${{ steps.plan.outputs.parallel }}
+      run: ${{ steps.lock.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare job-owned Go cache and scratch
+        if: runner.environment == 'self-hosted'
+        run: bash .github/scripts/prepare_runner.sh
+
+      - name: List the pull request's changed files
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+            --jq '[.[] | {filename, patch}]' | jq -s 'add // []' > "$RUNNER_TEMP/pr-files.json"
+
+      - name: Choose grammars
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GRAMMARS_INPUT: ${{ inputs.grammars }}
+          MAX_PARALLEL_INPUT: ${{ inputs.max_parallel }}
+        run: |
+          set -euo pipefail
+          args=(--event "$EVENT_NAME")
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            args+=(--grammars "$GRAMMARS_INPUT" --max-parallel "$MAX_PARALLEL_INPUT")
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            args+=(--pr-files "$RUNNER_TEMP/pr-files.json")
+          fi
+          python3 scripts/plan_grammar_receipts.py "${args[@]}"
+
+      - name: Check the corpus lock source
+        id: lock
+        env:
+          LOCK_URL: ${{ inputs.corpus_lock_url || vars.GTS_CORPUS_LOCK_URL }}
+          MATRIX: ${{ steps.plan.outputs.matrix }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if ! jq -e '.include | map(.grammar != "lean") | any' <<< "$MATRIX" > /dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"   # Lean only: it uses its own committed lock
+            exit 0
+          fi
+          status=0
+          scripts/fetch_grammar_receipt_lock.sh "$LOCK_URL" "$RUNNER_TEMP/corpus_sources.lock" || status=$?
+          if [[ "$status" == 0 ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$status" == 3 && "$EVENT_NAME" == "pull_request" ]]; then
+            echo "::notice::No corpus lock URL is configured, so the receipt jobs are skipped for this pull request."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
+
+  image:
+    # Build the cgo harness image once per Dockerfile and cache it, so the
+    # per-grammar jobs load it instead of building it.
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GTS_RUNNER_LABELS != '' && fromJSON(vars.GTS_RUNNER_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare job-owned Go cache and scratch
+        if: runner.environment == 'self-hosted'
+        run: bash .github/scripts/prepare_runner.sh
+
+      - name: Look for the cached image
+        id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/gts-harness-image.tar.zst
+          key: grammar-receipt-image-${{ hashFiles('cgo_harness/docker/Dockerfile') }}
+          lookup-only: true
+
+      - name: Build and save the image
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash cgo_harness/docker/run_parity_in_docker.sh --build-only
+          docker save "$GTS_IMAGE_TAG" | zstd -T0 -3 -o "$RUNNER_TEMP/gts-harness-image.tar.zst"
+          ls -l "$RUNNER_TEMP/gts-harness-image.tar.zst"
+
+      - name: Cache the image
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/gts-harness-image.tar.zst
+          key: grammar-receipt-image-${{ hashFiles('cgo_harness/docker/Dockerfile') }}
+
+  receipt:
+    needs: [plan, image]
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GTS_ISOLATED_RUNNER_LABELS != '' && fromJSON(vars.GTS_ISOLATED_RUNNER_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      GRAMMAR: ${{ matrix.grammar }}
+      GTS_GRAMMAR_RECEIPT_WALL_TIMEOUT: 90m
+    steps:
+      # A pull request receipt records the pull request head, not the
+      # synthetic merge commit.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Prepare job-owned Go cache and scratch
+        if: runner.environment == 'self-hosted'
+        run: bash .github/scripts/prepare_runner.sh
+
+      - name: Restore the harness image
+        id: image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/gts-harness-image.tar.zst
+          key: grammar-receipt-image-${{ hashFiles('cgo_harness/docker/Dockerfile') }}
+
+      - name: Load or build the harness image
+        run: |
+          set -euo pipefail
+          if [[ -f "$RUNNER_TEMP/gts-harness-image.tar.zst" ]]; then
+            zstd -dc "$RUNNER_TEMP/gts-harness-image.tar.zst" | docker load
+          else
+            bash cgo_harness/docker/run_parity_in_docker.sh --build-only
+          fi
+          docker image inspect "$GTS_IMAGE_TAG" > /dev/null
+
+      - name: Restore this grammar's C oracle build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: harness_out/parity_c_ref_cache
+          key: grammar-receipt-c-ref-${{ runner.os }}-${{ matrix.grammar }}-${{ hashFiles('grammars/languages.lock', 'cgo_harness/go.mod', 'cgo_harness/parity_c_loader_cgo.go', 'cgo_harness/grammar_receipts/*lock') }}
+
+      - name: Check the corpus lock and pick this grammar's entry
+        id: corpus
+        env:
+          LOCK_URL: ${{ inputs.corpus_lock_url || vars.GTS_CORPUS_LOCK_URL }}
+        run: |
+          set -euo pipefail
+          sha256sum -c cgo_harness/grammar_receipts/lean_c_oracle.lock.sha256
+          sha256sum -c cgo_harness/grammar_receipts/lean_corpus_sources.lock.sha256
+          if [[ "$GRAMMAR" == "lean" ]]; then
+            lock=cgo_harness/grammar_receipts/lean_corpus_sources.lock
+          else
+            scripts/fetch_grammar_receipt_lock.sh "$LOCK_URL" "$RUNNER_TEMP/corpus_sources.lock"
+            lock="$RUNNER_TEMP/corpus_sources.lock"
+          fi
+          entry="$(awk -v g="$GRAMMAR" '!/^#/ && $1 == g' "$lock")"
+          test "$(printf '%s\n' "$entry" | wc -l)" -eq 1
+          {
+            echo "lock=$lock"
+            echo "url=$(awk '{print $2}' <<< "$entry")"
+            echo "commit=$(awk '{print $3}' <<< "$entry")"
+            echo "digest=$(sha256sum <<< "$entry" | cut -c1-16)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore this grammar's corpus checkout
+        id: corpus-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/corpus_sources/${{ matrix.grammar }}
+          key: grammar-receipt-corpus-${{ matrix.grammar }}-${{ steps.corpus.outputs.digest }}
+
+      - name: Fetch the corpus checkout at its locked commit
+        if: steps.corpus-cache.outputs.cache-hit != 'true'
+        env:
+          CORPUS_URL: ${{ steps.corpus.outputs.url }}
+          CORPUS_COMMIT: ${{ steps.corpus.outputs.commit }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/corpus_sources/$GRAMMAR"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          git -C "$dir" init -q
+          git -C "$dir" remote add origin "$CORPUS_URL"
+          git -C "$dir" fetch --quiet --depth 1 origin "$CORPUS_COMMIT"
+          git -C "$dir" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$dir" rev-parse HEAD)" = "$CORPUS_COMMIT"
+
+      - name: Generate one grammar receipt
+        env:
+          LOCK: ${{ steps.corpus.outputs.lock }}
+        run: |
+          set -euo pipefail
+          RECEIPT_DIR="$RUNNER_TEMP/gts-receipts"
+          CORPUS_DIR="$RUNNER_TEMP/corpus_sources"
+          test -x /usr/bin/time || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends time > /dev/null; }
+          mkdir -p "$RECEIPT_DIR"
+          if [[ "$GRAMMAR" == "lean" ]]; then
+            expected="$(awk 'NF {print $1; exit}' "$LOCK.sha256")"
+            extra=(1)
+          else
+            expected="$(awk 'NF {print $1; exit}' cgo_harness/perf_scan/corpus_sources.lock.sha256)"
+            extra=()
+          fi
+          cgo_harness/grammar_receipts/run_one_in_docker.sh \
+            "$GRAMMAR" "$CORPUS_DIR" "$LOCK" "$expected" "$RECEIPT_DIR" "${extra[@]}"
+          cat "$RECEIPT_DIR/.$GRAMMAR.time"
+
+      - name: Shrink fresh mismatches
+        if: github.event_name == 'workflow_dispatch' && inputs.triage && matrix.grammar != 'lean'
+        run: |
+          set -euo pipefail
+          RECEIPT_DIR="$RUNNER_TEMP/gts-receipts"
+          mkdir -p "$RECEIPT_DIR/triage"
+          bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build --cpus 1 --memory 3g --gomemlimit 2GiB \
+            --label "grammar-triage-$GRAMMAR" \
+            --mount "$RUNNER_TEMP/corpus_sources:/corpus_sources:ro" \
+            --mount "$RECEIPT_DIR:/receipts" \
+            -- "cd /workspace/cgo_harness && GOWORK=off GOMAXPROCS=1 go run -tags treesitter_c_parity ./cmd/gts_mismatch \
+              -mode triage -grammar $GRAMMAR -receipt /receipts/$GRAMMAR.json \
+              -corpus /corpus_sources -dump /receipts/triage \
+              -max-tests 1500 -timeout 1m -parse-timeout 2s -max-dumps 0 \
+              > /receipts/triage/$GRAMMAR.jsonl"
+
+      - name: Upload the receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: grammar-receipt-${{ matrix.grammar }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/gts-receipts/${{ matrix.grammar }}.json
+            ${{ runner.temp }}/gts-receipts/.${{ matrix.grammar }}.time
+            ${{ runner.temp }}/gts-receipts/.${{ matrix.grammar }}.runner-time
+            ${{ runner.temp }}/gts-receipts/triage/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 90
+
+  summary:
+    needs: [plan, receipt]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == 'true' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GTS_RUNNER_LABELS != '' && fromJSON(vars.GTS_RUNNER_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare job-owned Go cache and scratch
+        if: runner.environment == 'self-hosted'
+        run: bash .github/scripts/prepare_runner.sh
+
+      - name: Download the receipts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: grammar-receipt-*-${{ github.run_id }}
+          path: receipts
+          merge-multiple: true
+
+      - name: Summarize
+        run: |
+          set -euo pipefail
+          python3 scripts/summarize_grammar_receipts.py --report-dir receipts
+          cat receipts/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the summary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: grammar-receipt-summary-${{ github.run_id }}
+          path: |
+            receipts/summary.md
+            receipts/parity-failures.md
+            receipts/run-metrics.json
+          retention-days: 90

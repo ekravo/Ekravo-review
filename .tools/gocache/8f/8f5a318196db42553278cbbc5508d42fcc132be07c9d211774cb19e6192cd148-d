@@ -1,0 +1,13 @@
+./checks.go
+./client.go
+./context.go
+./checks_test.go
+./ci_test.go
+./client_ancestry_test.go
+./client_r5_test.go
+./client_security_test.go
+./client_test.go
+./context_test.go
+./merge_test.go
+./repos_test.go
+./transient_test.go
