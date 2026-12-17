@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 // Finding lifecycle (R5/R-08). The reviews table keeps the per-commit JSON blob
@@ -606,7 +608,7 @@ func (s *Store) WaiveFinding(ctx context.Context, repo string, pr int, fingerpri
 	}
 	reason = strings.Join(strings.Fields(reason), " ")
 	if len(reason) > 500 {
-		reason = reason[:500]
+		reason = textutil.TruncateBytes(reason, 500)
 	}
 	now := time.Now().UTC()
 	stamp := now.Format(time.RFC3339)

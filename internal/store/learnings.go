@@ -6,6 +6,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 // Learning is one repo-scoped instruction learned from a review thread.
@@ -76,10 +78,10 @@ func (s *Store) AddLearning(ctx context.Context, repo, pathGlob, text, source st
 		return 0, fmt.Errorf("learning text is empty")
 	}
 	if len(text) > 500 {
-		text = text[:500]
+		text = textutil.TruncateBytes(text, 500)
 	}
 	if len(pathGlob) > 200 {
-		pathGlob = pathGlob[:200]
+		pathGlob = textutil.TruncateBytes(pathGlob, 200)
 	}
 	if source == "" {
 		source = "chat"
@@ -163,7 +165,7 @@ func (s *Store) UpdateLearning(ctx context.Context, repo string, id int64, text,
 			return false, fmt.Errorf("learning text is empty")
 		}
 		if len(clean) > 500 {
-			clean = clean[:500]
+			clean = textutil.TruncateBytes(clean, 500)
 		}
 		sets = append(sets, "text = ?")
 		args = append(args, clean)
@@ -171,7 +173,7 @@ func (s *Store) UpdateLearning(ctx context.Context, repo string, id int64, text,
 	if pathGlob != nil {
 		glob := strings.TrimSpace(*pathGlob)
 		if len(glob) > 200 {
-			glob = glob[:200]
+			glob = textutil.TruncateBytes(glob, 200)
 		}
 		sets = append(sets, "path_glob = ?")
 		args = append(args, glob)

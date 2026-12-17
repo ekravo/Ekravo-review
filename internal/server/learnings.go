@@ -69,7 +69,8 @@ func (s *Server) handleLearnings(w http.ResponseWriter, r *http.Request) {
 		}
 		ok, err := s.store.UpdateLearning(r.Context(), body.Repo, body.ID, body.Text, body.PathGlob, body.Enabled)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			s.log.Warn("could not update learning", "repo", body.Repo, "id", body.ID, "err", err)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not update learning"})
 			return
 		}
 		if !ok {

@@ -556,7 +556,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		}
 		// TLS usually terminates at a reverse proxy, so trust the standard
 		// forwarded header as well as a direct TLS connection.
-		secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		secure := r.TLS != nil || strings.EqualFold(forwardedValue(r.Header.Get("X-Forwarded-Proto")), "https")
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookie,
 			Value:    id,
@@ -867,6 +867,11 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid review id"})
@@ -923,7 +928,12 @@ func (s *Server) handleReviewFindings(w http.ResponseWriter, r *http.Request, re
 	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	findings, err := s.store.FindingsByReview(r.Context(), reviewID, status)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid status"})
+		if errors.Is(err, store.ErrInvalidFindingStatus) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid status"})
+			return
+		}
+		s.log.Error("dashboard review findings failed", "review", reviewID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "findings failed"})
 		return
 	}
 	counts, err := s.store.FindingCountsByReview(r.Context(), reviewID)
