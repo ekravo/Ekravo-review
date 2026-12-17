@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path"
 	"strings"
+
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 // fetchGit performs a blobless partial clone, scoped to the changed directories
@@ -85,7 +87,7 @@ func runGit(ctx context.Context, git, dir string, extraEnv []string, args ...str
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 400 {
-			msg = msg[:400]
+			msg = textutil.TruncateBytes(msg, 400)
 		}
 		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
 	}

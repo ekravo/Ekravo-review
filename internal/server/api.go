@@ -17,6 +17,7 @@ import (
 	"github.com/ekravo/Ekravo-review/v2/internal/config"
 	"github.com/ekravo/Ekravo-review/v2/internal/review"
 	"github.com/ekravo/Ekravo-review/v2/internal/store"
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 	"github.com/ekravo/Ekravo-review/v2/internal/version"
 )
 
@@ -704,7 +705,7 @@ func (s *Server) handleReviews(w http.ResponseWriter, r *http.Request) {
 	}
 	search := strings.TrimSpace(q.Get("q"))
 	if len(search) > 200 {
-		search = search[:200]
+		search = textutil.TruncateBytes(search, 200)
 	}
 	sort := strings.ToLower(strings.TrimSpace(q.Get("sort")))
 	if sort != "repo" {
