@@ -1,3 +1,0 @@
-go test fuzz v1
-[]byte("package main\n\nfunc main() {\"00000000000\n,")
-byte('\x00')
