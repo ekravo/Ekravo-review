@@ -1,7 +1,0 @@
-./evidence.go
-./findings.go
-./machine.go
-./payload.go
-./prompts.go
-./render.go
-./schema.go

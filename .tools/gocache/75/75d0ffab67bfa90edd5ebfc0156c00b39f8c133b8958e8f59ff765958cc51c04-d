@@ -1,9 +1,0 @@
-./app.go
-./carry.go
-./checkrun.go
-./cigate.go
-./context.go
-./evidence.go
-./findings.go
-./payload.go
-./trigger.go

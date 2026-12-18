@@ -1,8 +1,0 @@
-./api.go
-./learnings.go
-./metrics.go
-./ratelimit.go
-./sarif.go
-./server.go
-./waivers.go
-./watch.go

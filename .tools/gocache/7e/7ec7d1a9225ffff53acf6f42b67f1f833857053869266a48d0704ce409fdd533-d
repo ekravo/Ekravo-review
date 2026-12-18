@@ -1,5 +1,0 @@
-./classify.go
-./parser.go
-./classify_test.go
-./numbered_test.go
-./parser_test.go
