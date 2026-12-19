@@ -8,6 +8,7 @@ import (
 
 	"github.com/ekravo/Ekravo-review/v2/internal/config"
 	"github.com/ekravo/Ekravo-review/v2/internal/diff"
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 const schema = `{"findings":[{"file":"path/to/file","line":42,` +
@@ -453,7 +454,7 @@ Confirm only when a specific line in the excerpt demonstrates the defect. When i
 func fenceBody(body string) string {
 	body = strings.TrimSpace(body)
 	if len(body) > 1200 {
-		body = body[:1200] + "…"
+		body = textutil.Truncate(body, 1200)
 	}
 	return body
 }

@@ -23,6 +23,8 @@ dist/
 
 # go
 vendor/
+.tools/
+gomodcache/
 
 # editor / OS
 .DS_Store

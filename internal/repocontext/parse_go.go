@@ -7,6 +7,8 @@ import (
 	"go/token"
 	"strconv"
 	"strings"
+
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
 
 // goCancelEvery is how many AST nodes parseGo walks between cancellation
@@ -207,7 +209,7 @@ func cleanSignature(s string) string {
 	}
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > 300 {
-		s = s[:300] + "…"
+		s = textutil.Truncate(s, 300)
 	}
 	return s
 }

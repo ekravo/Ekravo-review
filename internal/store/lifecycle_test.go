@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -341,8 +342,8 @@ func TestFindingsByReviewFiltersByStatus(t *testing.T) {
 	if len(waived) != 1 || waived[0].Fingerprint != "fp-b" {
 		t.Fatalf("waived findings = %+v, want fp-b", waived)
 	}
-	if _, err := s.FindingsByReview(ctx, first.ID, "bogus"); err == nil {
-		t.Fatal("FindingsByReview accepted an unknown status")
+	if _, err := s.FindingsByReview(ctx, first.ID, "bogus"); !errors.Is(err, ErrInvalidFindingStatus) {
+		t.Fatalf("FindingsByReview(bogus) error = %v, want ErrInvalidFindingStatus", err)
 	}
 	counts, err := s.FindingCountsByReview(ctx, first.ID)
 	if err != nil {

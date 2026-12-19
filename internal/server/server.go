@@ -76,8 +76,14 @@ func (c *deliveryCache) claim(id string) bool {
 		c.sweepLocked(now)
 		c.lastSweep = now
 	}
-	if at, dup := c.seen[id]; dup && now.Before(at.Add(c.ttl)) {
-		return false
+	if at, dup := c.seen[id]; dup {
+		if now.Before(at.Add(c.ttl)) {
+			return false
+		}
+		// An expired entry for this same id is about to be overwritten in
+		// place, so the map cannot grow: skip the shed below.
+		c.seen[id] = now
+		return true
 	}
 	if len(c.seen) >= c.max {
 		// Shed the oldest entry rather than growing past the cap.

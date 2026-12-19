@@ -59,7 +59,7 @@ func (s *Server) handleWaivers(w http.ResponseWriter, r *http.Request) {
 	saved, err := s.store.CreateWaiver(r.Context(), wv)
 	if err != nil {
 		s.log.Warn("could not create waiver", "fingerprint", body.Fingerprint, "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not create waiver"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create waiver"})
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"waiver": saved})

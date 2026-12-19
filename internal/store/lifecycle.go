@@ -8,7 +8,14 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ekravo/Ekravo-review/v2/internal/textutil"
 )
+
+// ErrInvalidFindingStatus is returned when FindingsByReview is asked to filter
+// on a status that does not exist. Callers use errors.Is to tell a bad query
+// parameter (400) from a store failure (500).
+var ErrInvalidFindingStatus = errors.New("invalid finding status")
 
 // Review-scoped finding lifecycle (R8a). The reviews table still carries the
 // per-commit JSON blob for compatibility, but findings now live in their own
@@ -378,7 +385,7 @@ func (s *Store) FindingsByReview(ctx context.Context, reviewID int64, status str
 	switch status {
 	case "", string(FindingOpen), string(FindingResolved), string(FindingWaived):
 	default:
-		return nil, fmt.Errorf("invalid finding status %q", status)
+		return nil, fmt.Errorf("%w %q", ErrInvalidFindingStatus, status)
 	}
 
 	query := `SELECT ` + findingColumns + ` FROM findings WHERE ` + findingReviewClause
@@ -473,7 +480,7 @@ func (s *Store) CreateWaiver(ctx context.Context, w Waiver) (Waiver, error) {
 	}
 	w.Reason = strings.Join(strings.Fields(w.Reason), " ")
 	if len(w.Reason) > 500 {
-		w.Reason = w.Reason[:500]
+		w.Reason = textutil.TruncateBytes(w.Reason, 500)
 	}
 	w.CreatedBy = strings.TrimSpace(w.CreatedBy)
 	if w.CreatedBy == "" {
@@ -527,6 +534,27 @@ ON CONFLICT(fingerprint) DO UPDATE SET
 UPDATE findings SET status = ?, waived_by = '', waived_at = '', waiver_reason = '', updated_at = ?
 WHERE id = ?`, string(FindingOpen), now.Format(time.RFC3339), st.ID); err != nil {
 				return Waiver{}, fmt.Errorf("reopen finding %s: %w", st.Fingerprint, err)
+			}
+			st.Status = FindingOpen
+			st.WaivedBy = ""
+			st.WaivedAt = time.Time{}
+			st.WaiverReason = ""
+			st.UpdatedAt = now
+			if err := insertFindingEvent(ctx, tx, st, EventReopened, w.CreatedBy, "waiver expired", st.LastSeenSHA, now); err != nil {
+				return Waiver{}, err
+			}
+			if st.LastSeenReviewID > 0 {
+				payload := map[string]any{
+					"fingerprint": st.Fingerprint,
+					"path":        st.Path,
+					"line":        st.Line,
+					"status":      string(FindingOpen),
+					"created_by":  w.CreatedBy,
+					"reason":      "waiver expired",
+				}
+				if err := insertReviewEvent(ctx, tx, st.LastSeenReviewID, EventReviewFindingReopened, payload, now); err != nil {
+					return Waiver{}, err
+				}
 			}
 			continue
 		}

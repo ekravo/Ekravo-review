@@ -29,13 +29,6 @@ func (a *App) TriggerReview(ctx context.Context, repo string, number int, headSH
 	headSHA = strings.TrimSpace(headSHA)
 	key := fmt.Sprintf("%s#%d", repo, number)
 
-	if a.pool != nil && a.pool.Busy(key) && a.triggerHead(key) == headSHA {
-		// An empty head SHA means "review whatever is at the head"; while a
-		// review of this PR is in flight that request is already satisfied.
-		a.log.Info("dashboard trigger refused: review already queued or running",
-			"repo", repo, "pr", number, "head_sha", headSHA)
-		return 0, server.ErrReviewBusy
-	}
 	if !a.watching(ctx, repo) {
 		return 0, fmt.Errorf("repository %s is not watched", repo)
 	}
@@ -43,7 +36,21 @@ func (a *App) TriggerReview(ctx context.Context, repo string, number int, headSH
 		a.log.Warn("could not record open PR state", "repo", repo, "pr", number, "err", err)
 	}
 
-	id := a.rememberTrigger(key, headSHA)
+	// The busy check, the head recording, and the enqueue happen under one
+	// lock so two concurrent triggers for the same PR cannot both pass the
+	// check and queue two runs of the same commit.
+	a.triggerMu.Lock()
+	defer a.triggerMu.Unlock()
+
+	if a.busyTriggerLocked(key, headSHA) {
+		// An empty head SHA means "review whatever is at the head"; while a
+		// review of this PR is in flight that request is already satisfied.
+		a.log.Info("dashboard trigger refused: review already queued or running",
+			"repo", repo, "pr", number, "head_sha", headSHA)
+		return 0, server.ErrReviewBusy
+	}
+
+	id := a.rememberTriggerLocked(key, headSHA)
 	// A dashboard trigger is an explicit "review this again", so it forces past
 	// the unchanged-head shortcut the same way @handle recheck does.
 	if err := a.enqueuePR(repo, number, true); err != nil {
@@ -55,20 +62,22 @@ func (a *App) TriggerReview(ctx context.Context, repo string, number int, headSH
 	return id, nil
 }
 
-// triggerHead returns the head SHA the last trigger for key was for, or "" when
-// the trigger did not name one.
-func (a *App) triggerHead(key string) string {
-	a.triggerMu.Lock()
-	defer a.triggerMu.Unlock()
-	return a.triggerHeads[key]
+// busyTriggerLocked reports whether a dashboard trigger for key and headSHA
+// duplicates work already queued or running. An empty headSHA duplicates any
+// in-flight review of the PR; a named SHA duplicates only a review of that
+// same SHA. The caller holds triggerMu.
+func (a *App) busyTriggerLocked(key, headSHA string) bool {
+	if a.pool == nil || !a.pool.Busy(key) {
+		return false
+	}
+	return headSHA == "" || a.triggerHeads[key] == headSHA
 }
 
-// rememberTrigger records key's head SHA and returns the id assigned to the new
-// request. Ids are process-local and monotonic, which is all a queued request
-// needs: they let a caller correlate the 202 with the log line.
-func (a *App) rememberTrigger(key, headSHA string) int64 {
-	a.triggerMu.Lock()
-	defer a.triggerMu.Unlock()
+// rememberTriggerLocked records key's head SHA and returns the id assigned to
+// the new request. Ids are process-local and monotonic, which is all a queued
+// request needs: they let a caller correlate the 202 with the log line. The
+// caller holds triggerMu.
+func (a *App) rememberTriggerLocked(key, headSHA string) int64 {
 	if a.triggerHeads == nil {
 		a.triggerHeads = map[string]string{}
 	}
